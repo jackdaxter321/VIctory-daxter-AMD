@@ -1587,7 +1587,43 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            if view_cache_on() {
+                const SHAPE_SLOTS: usize = 256;
+                thread_local! {
+                    static SHAPE_CACHE: std::cell::RefCell<Vec<(usize, Option<Shape>)>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let p = payload(i, generation);
+                let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+                let shape_idx = (p >> PLACED_ADDRESS_BITS) as usize;
+                let slot = shape_idx & (SHAPE_SLOTS - 1);
+                let shape = SHAPE_CACHE.with(|c| {
+                    let c = c.borrow();
+                    c.get(slot).and_then(|(idx, sh)| (*idx == shape_idx).then_some(*sh)).flatten()
+                });
+                let (unordered, resource, rest) = match shape {
+                    Some(s) => s,
+                    None => {
+                        let s = *views_read().shapes.get(shape_idx)?;
+                        SHAPE_CACHE.with(|c| {
+                            let mut c = c.borrow_mut();
+                            if c.is_empty() {
+                                c.resize(SHAPE_SLOTS, (usize::MAX, None));
+                            }
+                            c[slot] = (shape_idx, Some(s));
+                        });
+                        s
+                    }
+                };
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&rest[..10]);
+                (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+                desc[12..].copy_from_slice(&rest[10..]);
+                return Some(View::Placed(unordered, resource, desc));
+            }
+            views_read().placed_of(i, generation)
+        }
         _ => None,
     }
 }

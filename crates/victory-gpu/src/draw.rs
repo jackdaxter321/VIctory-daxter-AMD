@@ -1013,9 +1013,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             return None;
         }
         let view = host.mirror(index, heap.handle(index)?, true)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // The copy the slot shows (`buffer_copy_quiet`), without falsely
+        // bumping `Shadow::used` during background heap sweeps (Port #13C).
+        let (shadow, address, len) = crate::descriptor::host::buffer_copy_quiet(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);

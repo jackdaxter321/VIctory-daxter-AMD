@@ -751,7 +751,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -3169,7 +3169,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -3193,7 +3193,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -3340,6 +3340,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3390,6 +3391,7 @@ pub(crate) fn let_go_idle_urgent() -> u64 {
         if map.is_empty() {
             return 0;
         }
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         let keys: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3510,7 +3512,7 @@ pub(crate) fn hot_copy_report() -> String {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -5765,6 +5767,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -5793,7 +5796,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -5802,7 +5805,14 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup_ex(address, len, false, true)
+}
+
+/// Port #13C: Non-touching [`find`] used by background heap sweeps
+/// (`heap_buffer_pass`) so scanning idle title slots does not falsely reset
+/// `Shadow::used` every 0.5 seconds and block slot reclamation.
+pub(crate) fn find_quiet(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup_ex(address, len, false, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -5827,7 +5837,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup_ex(address, len, true, true)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -5882,15 +5892,82 @@ fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) 
     });
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+/// Port #24G: Bumped whenever entries are removed from `LOOSE` so threads can
+/// cache provably un-shadowed 4 MiB loose windows without taking `BUFFERS.read()`
+/// or `LOOSE.read()` on every draw.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+// Port #24G: 32-entry direct-mapped thread-local loose-window span cache
+// keyed by 4 MiB window cell `((address >> 22) as usize) & 31`.
+thread_local! {
+    static LOOSE_SPAN: std::cell::RefCell<[(u64, u64, u64, u64, std::sync::Weak<Shadow>); 32]> =
+        const { std::cell::RefCell::new([const { (0, 0, 0, 0, std::sync::Weak::new()) }; 32]) };
+}
+
+fn found_loose_span(address: u64, end: u64, unsized_ask: bool, touch_used: bool) -> Option<Arc<Shadow>> {
+    if (unsized_ask && tails()) || fine() {
+        return None;
+    }
+    let bgen = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let lgen = LOOSE_CHANGED.load(Ordering::Acquire);
+    let slot = ((address >> 22) as usize) & 31;
+    let hit = LOOSE_SPAN.with(|c| {
+        let c = c.borrow();
+        let (s, e, bg, lg, ref w) = c[slot];
+        if bg == bgen && lg == lgen && s <= address && end <= e {
+            w.upgrade()
+        } else {
+            None
+        }
+    })?;
+    if BUFFERS_CHANGED.load(Ordering::Acquire) != bgen || LOOSE_CHANGED.load(Ordering::Acquire) != lgen {
+        return None;
+    }
+    note_loose_use(&hit, address, end, unsized_ask, touch_used);
+    Some(hit)
+}
+
+fn remember_loose_span(start: u64, len: u64, bgen: u64, lgen: u64, shadow: &Arc<Shadow>) {
+    let end = start.saturating_add(len);
+    let slot = ((start >> 22) as usize) & 31;
+    LOOSE_SPAN.with(|c| {
+        c.borrow_mut()[slot] = (start, end, bgen, lgen, Arc::downgrade(shadow));
+    });
+}
+
+#[inline(always)]
+fn note_loose_use(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool, touch_used: bool) {
+    if touch_used {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn lookup_ex(address: u64, len: u64, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
     let use_span = quick && span_cache_on();
-    if use_span && let Some(shadow) = found_span(address, end) {
-        return Some(shadow);
+    if use_span {
+        if let Some(shadow) = found_span(address, end) {
+            return Some(shadow);
+        }
+        if !any && let Some(shadow) = found_loose_span(address, end, len <= 1, touch_used) {
+            return Some(shadow);
+        }
     }
     {
         let map = buffers_read();
@@ -5925,7 +6002,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, touch_used);
             }
         }
     }
@@ -5938,7 +6015,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, touch_used);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6126,7 +6203,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -6239,32 +6316,39 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, touch_used: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
+        note_loose_use(shadow, address, end, unsized_ask, touch_used);
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            let lgen = LOOSE_CHANGED.load(Ordering::Acquire);
             note(shadow);
-            return Some(shadow.clone());
+            let cloned = shadow.clone();
+            drop(map);
+            // Port #24G: Populate TLS loose-window cache if no registered title
+            // buffer overlaps this window (proving future lookups in `[named.0, named.0 + named.1)`
+            // can bypass both `BUFFERS.read()` and `LOOSE.read()`).
+            if quick_find() && span_cache_on() && !fine() && named.1 == WINDOW {
+                let bmap = buffers_read();
+                let bgen = BUFFERS_CHANGED.load(Ordering::Acquire);
+                let wend = named.0.saturating_add(named.1);
+                let overlaps_buf = bmap
+                    .range(..(wend, 0))
+                    .rev()
+                    .take(64)
+                    .any(|(_, e)| e.end > named.0);
+                drop(bmap);
+                if !overlaps_buf {
+                    remember_loose_span(named.0, named.1, bgen, lgen, &cloned);
+                }
+            }
+            return Some(cloned);
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());

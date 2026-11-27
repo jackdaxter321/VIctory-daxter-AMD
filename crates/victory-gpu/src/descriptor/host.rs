@@ -170,6 +170,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Port #24G: Lock-free shadow of each `kept[i]` raw COM pointer (`0` if `None`)
+    /// so `keep_ref` skips the mutex completely when a slot already holds the same resource.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1815,6 +1818,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3236,16 +3240,23 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let want = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw[index as usize].load(Acquire) == want {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                self.kept_raw[index as usize].store(want, Release);
                 return;
             }
+            self.kept_raw[index as usize].store(want, Release);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3255,18 +3266,24 @@ impl HostHeap {
         }
     }
 
-    /// Port #24B: Zero-clone variant of [`HostHeap::keep`] that compares raw
-    /// COM pointers before calling `ID3D12Resource::clone()` (`AddRef()`).
+    /// Port #24B + #24G: Lock-free fast-path + zero-clone variant of [`HostHeap::keep`].
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let want = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        if self.kept_raw[index as usize].load(Acquire) == want {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                self.kept_raw[index as usize].store(want, Release);
                 return;
             }
+            self.kept_raw[index as usize].store(want, Release);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         if let Some(old) = old {
@@ -3364,6 +3381,7 @@ impl HostHeap {
                     .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
                 {
                     if let Some(old) = g.take() {
+                        self.kept_raw[slot].store(0, Release);
                         drop(g);
                         crate::host::retire_resource(old);
                         reclaimed += 1;
@@ -4190,20 +4208,32 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_impl(view, true)
+}
+
+/// Port #13C: Non-touching variant of [`buffer_copy`] for background heap
+/// sweeps (`heap_buffer_pass`) so scanning idle descriptor slots does not
+/// falsely reset `Shadow::used` every 0.5 seconds and block slot reclamation.
+pub(crate) fn buffer_copy_quiet(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_impl(view, false)
+}
+
+fn buffer_copy_impl(view: &View, touch_used: bool) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    let find_fn = if touch_used { crate::shadow::find } else { crate::shadow::find_quiet };
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = find_fn(base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = find_fn(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
