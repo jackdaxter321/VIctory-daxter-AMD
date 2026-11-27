@@ -3321,14 +3321,21 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Port #13: Reclaims stale title descriptor slots still retaining idle
-    /// loose-window `ID3D12Resource` references in `self.kept` (which would
-    /// otherwise keep `references(&s.buffer) > 1` and block `let_go_idle()`).
-    /// Only clears slots whose resource is in `dead_ptrs` and that have not
-    /// been read through a draw table within the last 300 frames. Clears both
-    /// `quick` and `made` under `made.lock(slot)` so any future access re-creates
-    /// the descriptor cleanly on demand.
-    pub(crate) fn reclaim_idle_kept(&self, dead_ptrs: &crate::host::ByCopy<()>) -> u64 {
+    /// Port #13 / #13B: Reclaims stale descriptor slots still retaining idle
+    /// loose-window `ID3D12Resource` references in `self.kept` (and `Arc<Shadow>`
+    /// entries in `self.buffer_sweep`) that would otherwise pin `references(&s.buffer) > 1`
+    /// and block `let_go_idle()`.
+    ///
+    /// Two 100%-lossless tiers:
+    /// 1. **Free dynamic slots (`self.count .. self.count + self.dynamic`)** where
+    ///    `taken == false`: no active command list owns them, so dropping their
+    ///    stale `kept` COM ref has zero visual risk.
+    /// 2. **Title slots (`0 .. self.count`)** ONLY when either:
+    ///    - the loose window's backing title memory is already unmapped (`unmapped == true`), OR
+    ///    - the slot is a tabled slot (`tabled != 0`) unused for `>= 300` frames
+    ///      (so `State::tables` transparently recreates it on any future use).
+    ///    Active bindless-only mapped slots (`tabled == 0 && !unmapped`) are left untouched.
+    pub(crate) fn reclaim_idle_kept(&self, dead_ptrs: &crate::host::ByCopy<bool>) -> u64 {
         if self.sampler || dead_ptrs.is_empty() {
             return 0;
         }
@@ -3336,23 +3343,60 @@ impl HostHeap {
         use windows::core::Interface;
         let now_frame = crate::frame::current();
         let mut reclaimed = 0u64;
-        for slot in 0..self.count {
-            if let Some(t) = self.tabled.get(slot as usize) {
-                let raw = t.load(Relaxed) & !TABLED_READ;
-                if raw != 0 && now_frame.saturating_sub(u64::from(raw - 1)) < 300 {
+
+        // Tier 1: Reclaim stale COM references from FREE dynamic slots.
+        if self.dynamic > 0
+            && let Ok(guard) = self.next.try_lock()
+        {
+            let taken = &guard.1;
+            for dyn_i in 0..(self.dynamic as usize).min(taken.len()) {
+                if taken[dyn_i] {
                     continue;
                 }
+                let slot = self.count as usize + dyn_i;
+                let Some(cell) = self.kept.get(slot) else {
+                    continue;
+                };
+                let Ok(mut g) = cell.try_lock() else {
+                    continue;
+                };
+                if g.as_ref()
+                    .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
+                {
+                    if let Some(old) = g.take() {
+                        drop(g);
+                        crate::host::retire_resource(old);
+                        reclaimed += 1;
+                    }
+                }
             }
-            let matched = self
+        }
+
+        // Tier 2: Reclaim unmapped or stale tabled title slots (and drop their
+        // `BufferSweep` `Arc<Shadow>` entry so `strong_count` reaches 1).
+        let mut cleared_title_slots = Vec::new();
+        for slot in 0..self.count {
+            let tabled_raw = self
+                .tabled
+                .get(slot as usize)
+                .map_or(0, |t| t.load(Relaxed) & !TABLED_READ);
+            let matched_unmapped = self
                 .kept
                 .get(slot as usize)
                 .and_then(|m| m.try_lock().ok())
-                .is_some_and(|g| {
+                .and_then(|g| {
                     g.as_ref()
-                        .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
+                        .and_then(|r| dead_ptrs.get(&(r.as_raw() as usize)).copied())
                 });
-            if !matched {
+            let Some(unmapped) = matched_unmapped else {
                 continue;
+            };
+            if !unmapped {
+                // Only touch mapped slots that were tabled and idle >= 300 frames;
+                // never touch active bindless-only mapped slots (`tabled_raw == 0`).
+                if tabled_raw == 0 || now_frame.saturating_sub(u64::from(tabled_raw - 1)) < 300 {
+                    continue;
+                }
             }
             let _made_guard = self.made.lock(slot);
             let still_matched = self.kept.get(slot as usize).is_some_and(|m| {
@@ -3368,12 +3412,17 @@ impl HostHeap {
                 q.store(0, Release);
             }
             self.made.set(slot, 0);
-            // Only replace the view with null & retire the old resource;
-            // `null_raw_at` calls `keep(slot, None)` which retires the old ref
-            // safely via `retire_resource` (waiting for in-flight GPU work).
             let _ = self.made.get(slot).map(|_| Acquire);
             self.null_raw_at(slot);
+            cleared_title_slots.push(slot);
             reclaimed += 1;
+        }
+        if !cleared_title_slots.is_empty()
+            && let Ok(mut sweep) = self.buffer_sweep.try_lock()
+        {
+            for slot in cleared_title_slots {
+                sweep.remove_slot(slot);
+            }
         }
         reclaimed
     }

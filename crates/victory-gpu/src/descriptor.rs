@@ -355,7 +355,7 @@ pub(crate) fn reclaimed_slots() -> u64 {
 /// Port #13: Scans live shader-visible view heaps and reclaims stale slots
 /// holding COM references to idle loose windows in `dead_ptrs`.
 #[cfg(windows)]
-pub(crate) fn reclaim_idle_kept(dead_ptrs: &crate::host::ByCopy<()>) -> u64 {
+pub(crate) fn reclaim_idle_kept(dead_ptrs: &crate::host::ByCopy<bool>) -> u64 {
     if dead_ptrs.is_empty() {
         return 0;
     }

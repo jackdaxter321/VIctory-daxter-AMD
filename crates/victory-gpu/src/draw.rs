@@ -677,6 +677,14 @@ impl Default for BufferSweep {
     }
 }
 
+impl BufferSweep {
+    /// Port #13B: Drops a reclaimed title slot's `Arc<Shadow>` reference so
+    /// idle loose windows can reach `Arc::strong_count == 1` and be evicted.
+    pub(crate) fn remove_slot(&mut self, slot: u32) {
+        self.ranges.set(slot, None);
+    }
+}
+
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
         self.dense.clear();

@@ -3303,20 +3303,29 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    // Port #13: Under Watch/High RAM pressure, reclaim stale descriptor-heap
-    // `kept` slots holding COM references to long-idle loose windows BEFORE
-    // acquiring `LOOSE.write()` so their `references(&s.buffer)` drops to 1
-    // on the next sweep once retired.
-    if keep != u64::MAX && crate::live::slot_reclaim().unwrap_or(true) {
+    // Port #13 / #13B: Under Watch/High RAM pressure, reclaim stale free dynamic
+    // slots and stale/unmapped title slots holding COM/`Arc<Shadow>` references
+    // to long-idle loose windows BEFORE acquiring `LOOSE.write()` so their
+    // `Arc::strong_count` and `references(&s.buffer)` drop back to 1.
+    static SLOT_RECLAIM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let slot_reclaim_on = crate::live::slot_reclaim().unwrap_or_else(|| {
+        *SLOT_RECLAIM_ENV.get_or_init(|| {
+            std::env::var_os("VICTORY_PORT_SLOT_RECLAIM").is_none_or(|v| v != "0")
+        })
+    });
+    if keep != u64::MAX && slot_reclaim_on {
         let mut dead_ptrs = crate::host::ByCopy::default();
         if let Ok(map) = LOOSE.try_read() {
             use windows::core::Interface;
             for s in map.values() {
-                if Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms.max(8_000), 300)
-                    && crate::host::references(&s.buffer) > 1
-                {
-                    dead_ptrs.insert(s.buffer.as_raw() as usize, ());
+                if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms.max(8_000), 300) {
+                    continue;
+                }
+                let (start, slen) = s.span();
+                let unmapped = !crate::texture::committed(start as *const u8, 4096.min(slen as usize).max(1));
+                if unmapped || crate::host::references(&s.buffer) > 1 || Arc::strong_count(s) > 1 {
+                    // Value = whether backing title memory is already unmapped.
+                    dead_ptrs.insert(s.buffer.as_raw() as usize, unmapped);
                 }
             }
         }
