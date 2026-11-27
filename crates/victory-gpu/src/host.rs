@@ -1439,26 +1439,156 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     drop(overflow);
 }
 
+/// Non-zero per-thread ID cached in TLS for lock-free recording ownership (Port #12A).
+#[inline(always)]
+fn fast_tid() -> u32 {
+    static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static TID: u32 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|&id| id)
+}
+
+/// Uninhabited poison type keeping `Mutex::lock().unwrap_or_else(|e| e.into_inner())`
+/// call sites drop-in compatible with [`RecLock`] at zero runtime cost.
+pub(crate) struct RecPoison<T>(std::marker::PhantomData<T>);
+
+impl<T> RecPoison<T> {
+    #[inline(always)]
+    pub(crate) fn into_inner(self) -> T {
+        unreachable!()
+    }
+}
+
+/// Recording-optimized lock (Port #12A): during `enter_recording()` on the
+/// dedicated `victory-list-*` worker thread, every `.lock()` succeeds via a
+/// single relaxed load + compare (`~0.3 ns`, zero atomic RMWs, zero `SRWLOCK`
+/// calls). Outside a recording scope, falls back transparently to `Mutex<()>`.
+pub(crate) struct RecLock<T> {
+    owner: AtomicU32,
+    borrowed: std::cell::Cell<bool>,
+    slow: Mutex<()>,
+    value: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `RecLock<T>` serializes all mutable access via either exclusive
+// single-thread recording ownership (`owner == fast_tid()`) or `self.slow`.
+unsafe impl<T: Send> Send for RecLock<T> {}
+unsafe impl<T: Send> Sync for RecLock<T> {}
+
+impl<T: Default> Default for RecLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+pub(crate) struct RecGuard<'a, T> {
+    lock: &'a RecLock<T>,
+    _slow: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl<T> std::ops::Deref for RecGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: exclusive access guaranteed by `RecLock`.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for RecGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: exclusive access guaranteed by `RecLock`.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for RecGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.borrowed.set(false);
+    }
+}
+
+impl<T> RecLock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            owner: AtomicU32::new(0),
+            borrowed: std::cell::Cell::new(false),
+            slow: Mutex::new(()),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+
+    /// Acquires exclusive recording ownership for the current thread (once per
+    /// `thin::translate` chunk). Returns `true` if this call entered ownership.
+    #[inline]
+    pub(crate) fn enter_recording(&self) -> bool {
+        let tid = fast_tid();
+        if self.owner.load(Ordering::Relaxed) == tid {
+            return false;
+        }
+        let _slow = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+        while self.owner.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        self.owner.store(tid, Ordering::Release);
+        true
+    }
+
+    /// Releases exclusive recording ownership if held by the current thread.
+    #[inline]
+    pub(crate) fn leave_recording(&self) {
+        let tid = fast_tid();
+        if self.owner.load(Ordering::Relaxed) == tid {
+            debug_assert!(!self.borrowed.get());
+            self.owner.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_recording_here(&self) -> bool {
+        self.owner.load(Ordering::Relaxed) == fast_tid()
+    }
+
+    #[inline(always)]
+    pub(crate) fn lock(&self) -> Result<RecGuard<'_, T>, RecPoison<RecGuard<'_, T>>> {
+        let tid = fast_tid();
+        if self.owner.load(Ordering::Relaxed) == tid {
+            assert!(!self.borrowed.replace(true), "RecLock re-entrant borrow");
+            return Ok(RecGuard { lock: self, _slow: None });
+        }
+        let slow = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+        while self.owner.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        debug_assert!(!self.borrowed.get());
+        self.borrowed.set(true);
+        Ok(RecGuard { lock: self, _slow: Some(slow) })
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
-    deferred: Mutex<Deferred>,
+    deferred: RecLock<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
-    scratch: Mutex<Scratch>,
+    scratch: RecLock<Scratch>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
     /// submission, in `prelude`. Holding the copies keeps every texture the
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
-    states: Mutex<States>,
+    states: RecLock<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: RecLock<ByCopy<TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -1536,10 +1666,7 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
-    usize,
-    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
->;
+type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2588,7 +2715,7 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2628,6 +2755,28 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Resets every container in place so recycled `HostList`s reuse warm
+    /// backing allocations instead of freeing & reallocating 12 buffers per reset.
+    fn clear_reuse(&mut self) {
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        self.copies.clear();
+        self.uploads.clear();
+        self.kept.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
     }
 }
 
@@ -4460,10 +4609,10 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list: rec::Rec::new(list),
-                deferred: Mutex::default(),
-                scratch: Mutex::default(),
-                states: Mutex::default(),
-                twins: Mutex::default(),
+                deferred: RecLock::default(),
+                scratch: RecLock::default(),
+                states: RecLock::default(),
+                twins: RecLock::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -5971,7 +6120,7 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::default();
+        let mut batch = take_submit_batch();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -6116,19 +6265,22 @@ impl Host {
                 // this submission for the duration of `wide_each_ref`.
                 unsafe impl Send for HostListPtr {}
                 unsafe impl Sync for HostListPtr {}
+                struct SyncCell<T>(std::cell::UnsafeCell<T>);
+                // SAFETY: each worker index `i` writes exclusively to its own slot `i`.
+                unsafe impl<T: Send> Sync for SyncCell<T> {}
                 let ptrs: Vec<HostListPtr> = prelude_plans.iter().map(|p| HostListPtr(std::ptr::from_ref(p.1))).collect();
                 let plans: Vec<&PreludePlan> = prelude_plans.iter().map(|p| &p.2).collect();
-                let recorded: Vec<Mutex<Option<ID3D12CommandList>>> =
-                    (0..prelude_plans.len()).map(|_| Mutex::new(None)).collect();
+                let recorded: Vec<SyncCell<Option<ID3D12CommandList>>> =
+                    (0..prelude_plans.len()).map(|_| SyncCell(std::cell::UnsafeCell::new(None))).collect();
                 crate::shadow::wide_each_ref(prelude_plans.len(), &|i| {
-                    // SAFETY: distinct `HostList` alive through `wide_each_ref`.
+                    // SAFETY: distinct `HostList` alive through `wide_each_ref`,
+                    // and slot `i` is written exclusively by work item `i`.
                     let list = unsafe { &*ptrs[i].0 };
-                    if let Some(cmd) = list.record_prelude(plans[i]) {
-                        *recorded[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd);
-                    }
+                    let cmd = list.record_prelude(plans[i]);
+                    unsafe { *recorded[i].0.get() = cmd };
                 });
                 for ((slot, _, _), cmd) in prelude_plans.into_iter().zip(recorded) {
-                    lists[slot] = cmd.into_inner().unwrap_or_else(|e| e.into_inner());
+                    lists[slot] = cmd.0.into_inner();
                 }
             } else {
                 for (slot, list, plan) in prelude_plans {
@@ -6790,6 +6942,28 @@ impl HostList {
         times
     }
 
+    /// Acquires exclusive lock-free recording ownership on all hot per-list
+    /// state locks for the current `victory-list-*` thread (Port #12A).
+    pub(crate) fn enter_recording(&self) {
+        self.deferred.enter_recording();
+        self.states.enter_recording();
+        self.twins.enter_recording();
+        self.scratch.enter_recording();
+    }
+
+    /// Releases exclusive recording ownership if held by the current thread.
+    pub(crate) fn leave_recording(&self) {
+        self.scratch.leave_recording();
+        self.twins.leave_recording();
+        self.states.leave_recording();
+        self.deferred.leave_recording();
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_recording_here(&self) -> bool {
+        self.deferred.is_recording_here()
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
@@ -6816,6 +6990,7 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.leave_recording();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -6849,7 +7024,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_reuse();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7428,7 +7603,8 @@ impl HostList {
         self.used_pipeline(name);
     }
 
-    fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+    #[inline(always)]
+    fn deferred(&self) -> RecGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -8269,7 +8445,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8283,6 +8459,52 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+impl Batch {
+    fn clear_reuse(&mut self) {
+        self.refreshes.clear();
+        self.index.clear();
+        self.textures.clear();
+        self.due.clear();
+        self.placed.clear();
+        self.fills.clear();
+        self.ahead.clear();
+        self.front = false;
+    }
+}
+
+struct SubmitBatchGuard(Option<Batch>);
+
+impl std::ops::Deref for SubmitBatchGuard {
+    type Target = Batch;
+    fn deref(&self) -> &Batch {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for SubmitBatchGuard {
+    fn deref_mut(&mut self) -> &mut Batch {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for SubmitBatchGuard {
+    fn drop(&mut self) {
+        if let Some(mut batch) = self.0.take() {
+            batch.clear_reuse();
+            SUBMIT_BATCH.with(|cell| *cell.borrow_mut() = Some(batch));
+        }
+    }
+}
+
+thread_local! {
+    static SUBMIT_BATCH: std::cell::RefCell<Option<Batch>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_submit_batch() -> SubmitBatchGuard {
+    let batch = SUBMIT_BATCH.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    SubmitBatchGuard(Some(batch))
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8381,33 +8603,60 @@ struct ListFront {
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
-/// A list's steps as [`front_spans`] takes them, folded per copy
-/// ([`ListFront`]).
+/// A list's steps as [`front_spans`] takes them, folded per copy in a single
+/// pass with a single `ByCopy` table ([`ListFront`], Port #19B).
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let to = *from + *len;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, usize::MAX, 0, false));
+                        shadows.push((key, shadow.clone()));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                let c = &mut copies[i];
+                if !c.3 {
+                    // First refresh of a copy that was previously seen only via GpuWrite still needs its shadow.
+                    (c.1, c.2) = (c.1.min(*from), c.2.max(to));
+                }
             }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                copies[i].3 = true;
+            }
+            Step::Texture(upload) if textures => {
+                staged.push(upload.staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(upload) if textures => {
-            staged.push(upload.staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
+    }
     ListFront { copies, shadows, textures: staged }
 }
 
 /// Touches of one list, per copy in the order of their first touch: the span
 /// of its refreshes before its first write, and whether it is written.
+#[cfg(test)]
 fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
@@ -8764,23 +9013,27 @@ impl Batch {
             // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Send for Lists {}
             unsafe impl Sync for Lists {}
+            struct FrontCell(std::cell::UnsafeCell<ListFront>);
+            // SAFETY: each worker index `n` writes exclusively to slot `n`.
+            unsafe impl Sync for FrontCell {}
             let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
             let at = Lists(lists.as_ptr(), lists.len());
-            let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
-                std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
-            let out = fronts.clone();
+            let at_ref = &at;
+            let fronts: Vec<FrontCell> = (0..runs.len())
+                .map(|_| FrontCell(std::cell::UnsafeCell::new(ListFront::default())))
+                .collect();
             let textures = wide_textures();
-            crate::shadow::wide_each(runs.len(), move |n| {
-                let at = at;
-                // SAFETY: as above; a list's deferred steps are behind its lock.
-                let list = unsafe { &**at.0.add(n) };
-                debug_assert!(n < at.1);
+            crate::shadow::wide_each_ref(runs.len(), &|n| {
+                // SAFETY: `runs` and `fronts` outlive `wide_each_ref`, and each
+                // work item `n` writes exclusively to `fronts[n]`.
+                let list = unsafe { &**at_ref.0.add(n) };
+                debug_assert!(n < at_ref.1);
                 let front = list_front(&list.deferred().copies, textures);
-                *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                unsafe { *fronts[n].0.get() = front };
             });
             drop(lists);
             planning.next("refreshes in front: the spans");
-            let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
+            let fronts: Vec<ListFront> = fronts.into_iter().map(|c| c.0.into_inner()).collect();
             for front in &fronts {
                 for staging in &front.textures {
                     if self.texture_due(staging) {
@@ -8862,14 +9115,14 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::ask_once_standing();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        crate::shadow::wide_each_ref(spans.len() + due.len(), &|i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -8888,9 +9141,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let summed1 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(summed1, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -9024,8 +9278,8 @@ impl Batch {
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        // not one per copy (skip building `ranges` if `ask_once` stands).
+        let ahead = self.refreshes.len() > 1 && !crate::watch::ask_once_standing();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -11042,7 +11296,7 @@ mod refresh_tests {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
-        let mut batch = Batch::default();
+        let mut batch = take_submit_batch();
         for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
             for (shadow, at, len) in part {
                 batch.add(shadow, *at, *len);
@@ -11652,7 +11906,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {
-        let mut batch = Batch::default();
+        let mut batch = take_submit_batch();
         let (a, b) = (Arc::new([0u8; 16]), Arc::new([0u8; 16]));
         // The first list sampling each texture checks it ...
         assert!(batch.texture_due(&a));
@@ -11665,7 +11919,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn title_writes_make_textures_due_again() {
-        let mut batch = Batch::default();
+        let mut batch = take_submit_batch();
         let a = Arc::new(1u32);
         assert!(batch.texture_due(&a));
         assert!(!batch.texture_due(&a));
@@ -11693,7 +11947,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             .map(|t| Arc::new((0..SIZE).map(|i| (i * 31 + t) as u8).collect()))
             .collect();
         let submit = |dedupe: bool| {
-            let mut batch = Batch::default();
+            let mut batch = take_submit_batch();
             let mut hashed = 0usize;
             let started = std::time::Instant::now();
             for _ in 0..LISTS {

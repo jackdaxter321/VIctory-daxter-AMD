@@ -121,7 +121,7 @@ struct List {
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
+    state: crate::host::RecLock<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -145,6 +145,47 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// Exclusive lock-free recording scope for `thin::Recording::run` (Port #12A):
+/// acquires ownership of `List::state` and `HostList::{deferred, states, twins,
+/// scratch}` ONCE per chunk so all commands inside the chunk run with zero
+/// `SRWLOCK` / atomic RMWs per draw call, and releases ownership cleanly on drop.
+#[cfg(windows)]
+pub(crate) struct ThinRecScope {
+    this: This,
+    entered: bool,
+}
+
+#[cfg(windows)]
+impl ThinRecScope {
+    pub(crate) fn enter(this: This) -> Self {
+        if this.is_null() {
+            return Self { this, entered: false };
+        }
+        // SAFETY: `this` is a live back list owned exclusively by `thin::Recording::run`.
+        let list = unsafe { &*this.cast::<List>() };
+        let entered = list.state.enter_recording();
+        if entered && let Some(host) = list.host.as_ref() {
+            host.enter_recording();
+        }
+        Self { this, entered }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThinRecScope {
+    fn drop(&mut self) {
+        if !self.entered || self.this.is_null() {
+            return;
+        }
+        // SAFETY: `self.this` stays alive for the duration of `translate()`.
+        let list = unsafe { &*self.this.cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            host.leave_recording();
+        }
+        list.state.leave_recording();
+    }
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -340,7 +381,14 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
+    let was_recording = list.host.as_ref().is_some_and(|h| h.is_recording_here());
     if let Some(done) = list.host.replace(fresh) {
+        if was_recording {
+            done.leave_recording();
+            if let Some(host) = list.host.as_ref() {
+                host.enter_recording();
+            }
+        }
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
@@ -618,7 +666,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            crate::host::RecLock::new(state)
         },
         #[cfg(windows)]
         earlier: Vec::new(),
@@ -2223,8 +2271,12 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        let was_recording = current.is_recording_here();
         current.close();
         if let Some(done) = list.host.replace(fresh) {
+            if was_recording && let Some(host) = list.host.as_ref() {
+                host.enter_recording();
+            }
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
