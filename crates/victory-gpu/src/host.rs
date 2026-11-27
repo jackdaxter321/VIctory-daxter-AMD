@@ -8165,11 +8165,15 @@ impl HostList {
                         refreshed += *len as u64;
                     }
                     // Port #23: when `refresh_front` covered every step and no
-                    // `GpuWrite` or `title_written` has intervened, this refresh
-                    // is guaranteed already satisfied by `batch.ahead`.
-                    if !batch.front_clean {
-                        batch.add(shadow, *address, *len);
+                    // `title_written` intervened, ANY shadow not yet touched by
+                    // `Step::GpuWrite` is guaranteed already covered by `ahead`!
+                    if batch.front_clean {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if batch.written_shadows.is_empty() || !batch.written_shadows.contains(&key) {
+                            continue;
+                        }
                     }
+                    batch.add(shadow, *address, *len);
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -8199,6 +8203,14 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    // Port #23: deduplicate repeated identical `(shadow, addr, len)`
+                    // GpuWrite declarations in the same submission when no refresh
+                    // of `shadow` is queued in `batch.index` (skips thousands of
+                    // redundant `shadow.pending`/`shadow.flights` Mutex locks!).
+                    if !batch.index.contains_key(&key) && !batch.written_ranges.insert((key, *address, *len)) {
+                        continue;
+                    }
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -8479,12 +8491,20 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
-    /// Port #23: true from `refresh_spans()` until the first `GpuWrite` or
-    /// `title_written()`. While true, every `Step::Refresh` is guaranteed
-    /// already covered by `ahead` and skipped in O(1) without hashing.
+    /// Port #23: true from `refresh_spans()` until `title_written()`. While
+    /// true, any `Step::Refresh(shadow)` whose `shadow` has NOT been touched by
+    /// `Step::GpuWrite` yet (`!written_shadows.contains(&key)`) is guaranteed
+    /// already covered by `ahead` and skipped without hashing.
     front_clean: bool,
+    /// Port #23: tiny list of shadows touched by `Step::GpuWrite` since
+    /// `refresh_spans()` (typically 0..20 entries — L1-cached linear scan).
+    written_shadows: Vec<usize>,
+    /// Port #23: deduplicates identical `(shadow_ptr, address, len)` `Step::GpuWrite`
+    /// declarations within the same submission (eliminating thousands of
+    /// redundant `shadow.pending`/`shadow.flights` Mutex locks per frame).
+    written_ranges: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Port #23: 1-entry cache `(key, from, to)` for consecutive `Step::Refresh`
-    /// lookups after `front_clean` drops to false.
+    /// lookups after `front_clean` drops to false or on a written shadow.
     last_ahead: (usize, usize, usize),
 }
 
@@ -8499,6 +8519,8 @@ impl Batch {
         self.ahead.clear();
         self.front = false;
         self.front_clean = false;
+        self.written_shadows.clear();
+        self.written_ranges.clear();
         self.last_ahead = (0, 0, 0);
     }
 }
@@ -8982,8 +9004,10 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
-        self.front_clean = false;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.front_clean && !self.written_shadows.contains(&key) {
+            self.written_shadows.push(key);
+        }
         if !self.front {
             self.ahead.remove(&key);
             if self.last_ahead.0 == key {
@@ -9037,6 +9061,8 @@ impl Batch {
         self.ahead.clear();
         self.textures.clear();
         self.front_clean = false;
+        self.written_shadows.clear();
+        self.written_ranges.clear();
         self.last_ahead = (0, 0, 0);
     }
 
@@ -9134,6 +9160,8 @@ impl Batch {
         planning.end();
         self.front = true;
         self.front_clean = true;
+        self.written_shadows.clear();
+        self.written_ranges.clear();
         self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));

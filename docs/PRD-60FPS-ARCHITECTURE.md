@@ -63,6 +63,22 @@ To cross from **~20–30 FPS (`33–50 ms`)** to **60 FPS+ (`<= 16.6 ms`)**, mic
 - `gap` (game threads + `VICTORY_THIN` translation + present): **`<= 3.0 ms`**
 - GPU execution (`RX 9070 XT` at 1080p/1440p): **`<= 14.0 ms`** (overlapped with CPU)
 
+### 2.1 What Is Actually Required for 60 FPS (The Real Holdups — Pre-Profile Analysis)
+
+Live telemetry (`PID 300`, `4,500–5,800 draws`, `40.7–42.8 ms` / `23.4–24.6 FPS`, `gpu_wait_ms = 0.0 ms`) proved that **the RX 9070 XT GPU is NOT the bottleneck**, and **no single port** takes open world from `24 → 60 FPS`. Every millisecond of the `41 ms` open-world frame sits in **4 distinct CPU buckets**, and reaching `<= 16.6 ms` (60 FPS) requires cutting **all four**:
+
+| Bucket | Measured Cost (`5.5k draws`) | Root Cause (Measured Evidence) | Which Ports Actually Cut It |
+|---|---:|---|---|
+| **1. `gap`** *(biggest unknown!)* | **`~16.0 ms`** | GTA 6 game threads + `VICTORY_THIN` command recording + **`60k–83k/sec` Windows page faults** stalling game threads + `back_ms` (`10–12 ms`) fighting for Ryzen 5700X cores. *Alone is nearly the entire `16.6 ms` 60 FPS budget!* | **Port #11 (VEH lock fixed)** frees cores (`-2 to -4 ms`), **Port #9** kills 80k/s write-guard faults (`-3 to -6 ms`), **Port #12B** removes per-draw table cloning, **Port #10** overlaps `submit` with `gap`. *(Needs `VICTORY_PROFILE` flamegraph to verify exact functions!)* |
+| **2. `copy_ms`** | **`~9.0 ms`** | Copying `~30 MB/frame` (`350–500 MB/s`) into >4 GiB shadow buffers. `hot_copies.txt` proved **19 of the top 20 hottest copy buffers** are `cover=Scattered`, `cover=None` (private `VirtualAlloc`), or `cover=Holes` — NOT contiguous `Cover::Run` — so naive `OpenExistingHeap` (Port #20) hit `0` of them! | **Port #8B / #8C** — change `xmem.rs` to back non-sparse dynamic pools with contiguous `SEC_COMMIT` sections, or patch GTA 6's top upload allocators directly into ReBAR `GPU_UPLOAD` rings. |
+| **3. `ask_ms`** | **`~5.5 ms`** | Windows kernel `GetWriteWatch` page-table walks & cross-core TLB shootdowns. | **Port #8** (in-place buffers are never watched) + **Port #9** (patched dirty-write tracking replaces `GetWriteWatch` with a 3-instruction atomic bitmap). |
+| **4. `def + pre + stale + card + heaps + snap`** | **`~10.5 ms`** | Serial `run_deferred()` (`3.8 ms`), preludes (`1.8 ms`), stale merges (`1.6 ms`), card hash/upload (`1.5 ms`), heap sync (`1.5 ms`), snaps (`0.7 ms`). | **Port #11 (VEH lock fixed)** already proved **`-5 ms` `cpu_prep` + `-50%` `back_ms`**, **Port #23 (fixed)** cuts `def_ms`, **Port #10** overlaps `pre`/`card`/`heaps`. |
+
+**Realistic Honesty-First Milestones (to be re-audited after `VICTORY_PROFILE` capture):**
+- **Milestone A (`~30–35 FPS` locked in open world):** Fix Port #11's VEH lock bug (`-5 ms` prep + `-5.5 ms` async `back_ms`) + fix Port #23 (`def_ms`).
+- **Milestone B (`~45–50 FPS` in open world):** **Port #8B/8C** (kills `9 ms` `copy_ms`) + **Port #9** (kills `5.5 ms` `ask_ms` + 80k/s page-fault `gap`).
+- **Milestone C (`60 FPS+` / `<= 16.6 ms`):** **Port #10** (pipelined submit overlapping `gap`) + **Port #12B** (native bindless descriptors) + whatever hidden hotspots `VICTORY_PROFILE` reveals inside `gap`.
+
 ---
 
 ## 3. Detailed Architectural Engineering Specifications (Ports #8–#22)

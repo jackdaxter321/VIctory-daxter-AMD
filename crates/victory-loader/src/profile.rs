@@ -119,6 +119,47 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     });
 }
 
+/// Starts a lightweight background watcher that triggers a live stack profile
+/// whenever `%LOCALAPPDATA%\victory\profile_now.txt` is created (zero CPU
+/// overhead while idle). Optional file contents: `<seconds>,<interval_ms>`
+/// (defaults to `10,2`). Writes `%LOCALAPPDATA%\victory\profile_live.txt`.
+pub fn profile_on_demand(phase: fn() -> u32) {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("victory")) else {
+        return;
+    };
+    std::thread::Builder::new()
+        .name("victory-profile-watch".into())
+        .spawn(move || {
+            let trigger = dir.join("profile_now.txt");
+            let out = dir.join("profile_live.txt");
+            let done = dir.join("profile_done.txt");
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let Ok(text) = std::fs::read_to_string(&trigger) else {
+                    continue;
+                };
+                let _ = std::fs::remove_file(&trigger);
+                let _ = std::fs::remove_file(&done);
+                let mut parts = text.trim().split(',');
+                let secs = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(10.0).clamp(1.0, 60.0);
+                let ms = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(2.0).clamp(1.0, 50.0);
+                let start = Instant::now();
+                profile(
+                    (
+                        Duration::ZERO,
+                        Duration::from_secs_f64(secs),
+                        Duration::from_secs_f64(ms / 1000.0),
+                        out.to_string_lossy().into_owned(),
+                    ),
+                    start,
+                    phase,
+                );
+                let _ = std::fs::write(&done, format!("ok secs={secs} ms={ms}\n"));
+            }
+        })
+        .ok();
+}
+
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
     match turn(from, to, start.elapsed()) {

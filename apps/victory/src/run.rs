@@ -242,6 +242,11 @@ pub fn run(
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    {
+        victory_loader::profile_on_schedule(|| 0);
+        victory_loader::profile_on_demand(|| 0);
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
