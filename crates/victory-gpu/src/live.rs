@@ -42,6 +42,10 @@ static RELAY_KEEP_SNAPS: AtomicU64 = AtomicU64::new(UNSET);
 static READ_ORACLE: AtomicU64 = AtomicU64::new(UNSET);
 static SLOT_RECLAIM: AtomicU64 = AtomicU64::new(UNSET);
 static BAR_BUFFERS_MB: AtomicU64 = AtomicU64::new(UNSET);
+static PIPELINE_WORLD_WAIT_MS: AtomicU64 = AtomicU64::new(UNSET);
+/// Count of 1-second telemetry beats with active 3D rendering (`draws >= 1000`).
+/// Once `>= 5`, initial loading and frame-0 lighting-table bakes have completed.
+static WORLD_SETTLED_BEATS: AtomicU64 = AtomicU64::new(0);
 
 /// One-shot trigger requested via `zero_trim_now=1`, consumed by `xmem`.
 static ZERO_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -182,6 +186,16 @@ pub(crate) fn bar_buffers_bytes() -> Option<u64> {
     opt(&BAR_BUFFERS_MB).map(|v| v << 20)
 }
 
+pub(crate) fn pipeline_world_wait_ms() -> Option<u64> {
+    opt(&PIPELINE_WORLD_WAIT_MS).map(|v| v.min(5000))
+}
+
+/// True once the title has rendered at least 5 seconds of 3D scenes/world
+/// (`draws >= 1000`), safely past initial loading and frame-0 lighting bakes.
+pub(crate) fn world_settled() -> bool {
+    WORLD_SETTLED_BEATS.load(Ordering::Relaxed) >= 5
+}
+
 /// Called by `victory-hle::modules::xmem` whenever zero-page trimming finishes.
 pub fn note_zero_trimmed(total_bytes: u64) {
     ZERO_TRIMMED_BYTES.store(total_bytes, Ordering::Relaxed);
@@ -209,7 +223,11 @@ pub(crate) fn note_frame_stats(
     let x10 = |v: f64| if v.is_finite() && v >= 0.0 { (v * 10.0).round() as u64 } else { 0 };
     LAST_FPS_X10.store(x10(fps), Ordering::Relaxed);
     LAST_FRAME_MS_X10.store(x10(frame_ms), Ordering::Relaxed);
-    LAST_DRAWS.store(if draws.is_finite() && draws >= 0.0 { draws.round() as u64 } else { 0 }, Ordering::Relaxed);
+    let draws_u = if draws.is_finite() && draws >= 0.0 { draws.round() as u64 } else { 0 };
+    LAST_DRAWS.store(draws_u, Ordering::Relaxed);
+    if draws_u >= 1000 {
+        WORLD_SETTLED_BEATS.fetch_add(1, Ordering::Relaxed);
+    }
     LAST_CPU_MS_X10.store(x10(cpu_ms), Ordering::Relaxed);
     LAST_GPU_MS_X10.store(x10(gpu_ms), Ordering::Relaxed);
     LAST_COPY_MS_X10.store(x10(copy_ms), Ordering::Relaxed);
@@ -282,6 +300,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     let mut r_oracle = UNSET;
     let mut s_reclaim = UNSET;
     let mut b_bufs = UNSET;
+    let mut p_world_wait = UNSET;
     let mut reclaim = false;
     let mut zero_trim = false;
 
@@ -322,6 +341,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
             "read_oracle" => r_oracle = val,
             "slot_reclaim" => s_reclaim = val,
             "bar_buffers_mb" => b_bufs = val,
+            "pipeline_world_wait_ms" => p_world_wait = val,
             "reclaim_now" if val != 0 => reclaim = true,
             "zero_trim_now" if val != 0 => zero_trim = true,
             _ => {}
@@ -352,6 +372,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     READ_ORACLE.store(r_oracle, Ordering::Relaxed);
     SLOT_RECLAIM.store(s_reclaim, Ordering::Relaxed);
     BAR_BUFFERS_MB.store(b_bufs, Ordering::Relaxed);
+    PIPELINE_WORLD_WAIT_MS.store(p_world_wait, Ordering::Relaxed);
     TUNE_REVISION.fetch_add(1, Ordering::Relaxed);
     (reclaim, zero_trim)
 }

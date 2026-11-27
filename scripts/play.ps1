@@ -53,6 +53,7 @@ if ($Safe) {
     $settings.VICTORY_PORT_BAR_BUFFERS_MB = '0'; $settings.VICTORY_PORT_XMEM_COMMIT = '0'
     $settings.VICTORY_PORT_DIRECT_DYNAMIC = '0'; $settings.VICTORY_PORT_FRAME_VIEWS = '0'
     $settings.VICTORY_PORT_VB_CACHE = '0'; $settings.VICTORY_PORT_PIPELINE = '0'
+    $settings.VICTORY_PIPELINE_WORLD_WAIT_MS = '500'; $settings.VICTORY_PORT_MAPPED_COALESCE = '0'
     $settings.VICTORY_COPY_BESIDE = '0'; $settings.VICTORY_STORE_BESIDE = '0'
     $settings.Remove('VICTORY_WINDOWS_BAR_MB')
     $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')

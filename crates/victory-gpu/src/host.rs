@@ -277,11 +277,33 @@ unsafe impl Send for Aside {}
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static NEEDED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static COALESCE: OnceLock<bool> = OnceLock::new();
     if !wait_resident() {
         return Ok(());
     }
+    let coalesce = *COALESCE.get_or_init(|| {
+        std::env::var_os("VICTORY_PORT_MAPPED_COALESCE").is_none_or(|v| v != "0")
+    });
+    let want = if coalesce {
+        NEEDED_GEN.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        0
+    };
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if coalesce && DONE_GEN.load(Ordering::Acquire) >= want {
+        // Another thread's copy-queue submission started strictly after our
+        // resource was created and has already completed on the GPU.
+        return Ok(());
+    }
+    // Capture every caller that arrived before we submit to the copy queue.
+    let target = if coalesce {
+        NEEDED_GEN.load(Ordering::Acquire)
+    } else {
+        0
+    };
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -333,6 +355,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
         }
+    }
+    if coalesce {
+        DONE_GEN.store(target, Ordering::Release);
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);

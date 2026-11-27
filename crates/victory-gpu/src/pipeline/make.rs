@@ -437,10 +437,37 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Per-frame pipeline wait budget once the world has loaded (`VICTORY_PIPELINE_WORLD_WAIT_MS`,
+/// default `8` ms; `500` disables the traversal cap). Prevents 500 ms–10 s driving freezes when
+/// entering new districts with un-warmed PSOs while keeping the full budget during initial load.
+fn world_wait_budget() -> Duration {
+    if let Some(live_ms) = crate::live::pipeline_world_wait_ms() {
+        return Duration::from_millis(live_ms);
+    }
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_WORLD_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(8);
+        tracing::info!(millis, "host pipeline post-load traversal wait cap per frame (VICTORY_PIPELINE_WORLD_WAIT_MS)");
+        Duration::from_millis(millis)
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let mut budget = if screen { screen_budget() } else { wait_budget() };
+    if crate::live::world_settled() {
+        let cap = world_wait_budget();
+        if screen {
+            let screen_cap = (cap.saturating_mul(4)).max(Duration::from_millis(25));
+            budget = budget.min(screen_cap);
+        } else {
+            budget = budget.min(cap);
+        }
+    }
     if budget.is_zero() {
         return;
     }
