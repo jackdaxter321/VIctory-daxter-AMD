@@ -265,6 +265,14 @@ impl Pool {
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
                 if name == "victory-land" {
                     crate::cores::keep_helper_on_fast_cores(name);
+                    if std::env::var_os("VICTORY_RELAY_LOW_PRIO").is_none_or(|v| v != "0") {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        // SAFETY: lowering priority of our own async copy-back worker thread
+                        // so `back_ms` never preempts `victory-submit` or GTA 6 render threads.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                    }
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }

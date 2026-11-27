@@ -852,8 +852,8 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// Per-stage microsecond breakdown inside `Host::submit` for live X-ray telemetry:
-/// `[ask_once, stale_under_flights, front+deferred+fill+flush, take_snapshots, card_before, heaps+waiting, submission_count]`.
-static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// `[ask_once, stale_under_flights, front_total, take_snapshots, card_before, heaps+waiting, submission_count, front_refresh, front_deferred, front_prelude+flush]`.
+static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -3745,6 +3745,14 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    if std::env::var_os("VICTORY_RELAY_LOW_PRIO").is_none_or(|v| v != "0") {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: lowering priority of our own async copy-back coordinator so
+        // `back_ms` never preempts `victory-submit` or GTA 6 render threads.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
     let Some(host) = host() else {
         return;
     };
@@ -5975,20 +5983,39 @@ impl Host {
         let t_ask = std::time::Instant::now();
         let mut t_stale_us = 0u64;
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+            // Exact span collection (`ask_exact=1`, default): pass individual
+            // `Step::Refresh` spans straight to `watch::ask_once` (which sorts,
+            // collapses overlaps, and merges only gaps <= AHEAD_GAP) instead of
+            // collapsing all refreshes on the same Shadow into one giant
+            // `[min, max]` bounding box across hundreds of untouched MiB!
+            let ranges: Vec<(usize, usize)> = if crate::live::ask_exact().unwrap_or(true) {
+                let mut ranges = Vec::new();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.asked_ahead()
+                        {
+                            ranges.push((*address, *address + *len));
+                        }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                ranges
+            } else {
+                let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.asked_ahead()
+                        {
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, *address + *len));
+                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                        }
+                    }
+                }
+                spans.into_values().collect()
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -6037,6 +6064,8 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        PREP_STAGES_US[7].fetch_add(t_front.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let t_def = std::time::Instant::now();
         stage.next("submit: the lists' steps");
         // Collect prelude plans serially in exact submission order (so shared
         // texture states and twin flags transition deterministically), then
@@ -6062,6 +6091,8 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        PREP_STAGES_US[8].fetch_add(t_def.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let t_pre = std::time::Instant::now();
         if !prelude_plans.is_empty() {
             // Check whether any `HostList` appears twice in `prelude_plans`
             // (a submission may name a list twice); distinct lists can record
@@ -6109,6 +6140,7 @@ impl Host {
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        PREP_STAGES_US[9].fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
         PREP_STAGES_US[2].fetch_add(t_front.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -9622,6 +9654,10 @@ impl Meter {
                 PREP_STAGES_US[6].swap(0, Ordering::Relaxed) as f64 / frames,
                 snap_b as f64 / (1 << 20) as f64 / frames,
                 snap_bar_b as f64 / (1 << 20) as f64 / frames,
+                copy_mb,
+                PREP_STAGES_US[7].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+                PREP_STAGES_US[8].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+                PREP_STAGES_US[9].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
             ];
             crate::live::note_frame_stats(fps, ms, draws, cpu, gpu, copy_ms, texture_ms, back_ms, stages);
             let dropped = crate::draw::take_dropped() as f64 / frames;

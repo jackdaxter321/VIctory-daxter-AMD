@@ -37,6 +37,7 @@ static LAND_SKIP: AtomicU64 = AtomicU64::new(UNSET);
 static JOIN_PARTS: AtomicU64 = AtomicU64::new(UNSET);
 static ASK_SPREAD: AtomicU64 = AtomicU64::new(UNSET);
 static ASK_NORESET: AtomicU64 = AtomicU64::new(UNSET);
+static ASK_EXACT: AtomicU64 = AtomicU64::new(UNSET);
 static RELAY_KEEP_SNAPS: AtomicU64 = AtomicU64::new(UNSET);
 
 /// One-shot trigger requested via `zero_trim_now=1`, consumed by `xmem`.
@@ -64,6 +65,10 @@ static LAST_HEAPS_MS_X10: AtomicU64 = AtomicU64::new(0);
 static LAST_SUBS_X10: AtomicU64 = AtomicU64::new(0);
 static LAST_SNAP_MB_X10: AtomicU64 = AtomicU64::new(0);
 static LAST_SNAP_BAR_MB_X10: AtomicU64 = AtomicU64::new(0);
+static LAST_COPY_MB_X10: AtomicU64 = AtomicU64::new(0);
+static LAST_REF_MS_X10: AtomicU64 = AtomicU64::new(0);
+static LAST_DEF_MS_X10: AtomicU64 = AtomicU64::new(0);
+static LAST_PRE_MS_X10: AtomicU64 = AtomicU64::new(0);
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static LAST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
@@ -154,6 +159,10 @@ pub(crate) fn ask_noreset() -> Option<bool> {
     opt(&ASK_NORESET).map(|v| v != 0)
 }
 
+pub(crate) fn ask_exact() -> Option<bool> {
+    opt(&ASK_EXACT).map(|v| v != 0)
+}
+
 pub(crate) fn relay_keep_snaps() -> Option<bool> {
     opt(&RELAY_KEEP_SNAPS).map(|v| v != 0)
 }
@@ -180,7 +189,7 @@ pub(crate) fn note_frame_stats(
     copy_ms: f64,
     tex_ms: f64,
     back_ms: f64,
-    stages: [f64; 9],
+    stages: [f64; 13],
 ) {
     let x10 = |v: f64| if v.is_finite() && v >= 0.0 { (v * 10.0).round() as u64 } else { 0 };
     LAST_FPS_X10.store(x10(fps), Ordering::Relaxed);
@@ -200,6 +209,10 @@ pub(crate) fn note_frame_stats(
     LAST_SUBS_X10.store(x10(stages[6]), Ordering::Relaxed);
     LAST_SNAP_MB_X10.store(x10(stages[7]), Ordering::Relaxed);
     LAST_SNAP_BAR_MB_X10.store(x10(stages[8]), Ordering::Relaxed);
+    LAST_COPY_MB_X10.store(x10(stages[9]), Ordering::Relaxed);
+    LAST_REF_MS_X10.store(x10(stages[10]), Ordering::Relaxed);
+    LAST_DEF_MS_X10.store(x10(stages[11]), Ordering::Relaxed);
+    LAST_PRE_MS_X10.store(x10(stages[12]), Ordering::Relaxed);
 }
 
 const DEFAULT_TUNE_HEADER: &str = "\
@@ -249,6 +262,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     let mut j_parts = UNSET;
     let mut a_spread = UNSET;
     let mut a_noreset = UNSET;
+    let mut a_exact = UNSET;
     let mut r_keep = UNSET;
     let mut reclaim = false;
     let mut zero_trim = false;
@@ -285,6 +299,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
             "join_parts" => j_parts = val,
             "ask_spread" => a_spread = val,
             "ask_noreset" => a_noreset = val,
+            "ask_exact" => a_exact = val,
             "relay_keep_snaps" => r_keep = val,
             "reclaim_now" if val != 0 => reclaim = true,
             "zero_trim_now" if val != 0 => zero_trim = true,
@@ -311,6 +326,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     JOIN_PARTS.store(j_parts, Ordering::Relaxed);
     ASK_SPREAD.store(a_spread, Ordering::Relaxed);
     ASK_NORESET.store(a_noreset, Ordering::Relaxed);
+    ASK_EXACT.store(a_exact, Ordering::Relaxed);
     RELAY_KEEP_SNAPS.store(r_keep, Ordering::Relaxed);
     TUNE_REVISION.fetch_add(1, Ordering::Relaxed);
     (reclaim, zero_trim)
@@ -433,6 +449,10 @@ pub(crate) fn telemetry_tick() {
     let subs = LAST_SUBS_X10.load(Ordering::Relaxed) as f64 / 10.0;
     let snap_mb = LAST_SNAP_MB_X10.load(Ordering::Relaxed) as f64 / 10.0;
     let snap_bar_mb = LAST_SNAP_BAR_MB_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let copy_mb = LAST_COPY_MB_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let ref_ms = LAST_REF_MS_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let def_ms = LAST_DEF_MS_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let pre_ms = LAST_PRE_MS_X10.load(Ordering::Relaxed) as f64 / 10.0;
     let state = if draws < 100 {
         "MENU"
     } else if draws < 3500 {
@@ -445,9 +465,10 @@ pub(crate) fn telemetry_tick() {
         let path = dir.join("ram_census.txt");
         let line = format!(
             "pid={} uptime_s={} state={state} fps={fps:.1} frame_ms={frame_ms:.1} draws={draws} subs={subs:.1} \
-             cpu_prep_ms={cpu_ms:.1} gpu_wait_ms={gpu_ms:.1} copy_ms={copy_ms:.1} \
+             cpu_prep_ms={cpu_ms:.1} gpu_wait_ms={gpu_ms:.1} copy_ms={copy_ms:.1} copy_mb={copy_mb:.1} \
              tex_ms={tex_ms:.1} back_ms={back_ms:.1} \
              ask_ms={ask_ms:.1} stale_ms={stale_ms:.1} front_ms={front_ms:.1} \
+             ref_ms={ref_ms:.1} def_ms={def_ms:.1} pre_ms={pre_ms:.1} \
              snap_ms={snap_ms:.1} snap_mb={snap_mb:.1} snap_bar_mb={snap_bar_mb:.1} \
              card_ms={card_ms:.1} heaps_ms={heaps_ms:.1} \
              band={band:?} rebar={rebar} \
