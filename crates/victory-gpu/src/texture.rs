@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod gpu_detile;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1619,6 +1620,57 @@ impl Staging {
             .map(|(f, &rows)| (f.Offset, f.Footprint.RowPitch, rows * f.Footprint.Depth))
             .collect();
         crate::texstore::keep(self.shape, &self.layout, tiled, parts);
+    }
+
+    /// Port #15: Reads raw console-tiled bytes straight into a GPU upload slice
+    /// (`dst.len() == self.read`), updating `last.hash` (computed in cached RAM,
+    /// NEVER read back from WC upload memory!) and `keep_whole`. Returns `false`
+    /// if the texture should fall back to CPU `refresh()`.
+    pub(super) fn read_raw_for_gpu(&self, dst: &mut [u8]) -> bool {
+        let size = self.read;
+        if dst.len() != size || size == 0 {
+            return false;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let _mapped = if no_wait() {
+            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+                return with_read(size, |read| {
+                    if !crate::host::read_into(self.memory, read) {
+                        return false;
+                    }
+                    last.hash = Some(digest(read));
+                    self.keep_whole(read);
+                    dst.copy_from_slice(read);
+                    true
+                });
+            };
+            mapped
+        } else {
+            crate::watch::title_memory_reading()
+        };
+        if !committed(self.memory, size) {
+            last.partial = Some(crate::frame::current());
+            return with_read(size, |read| {
+                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                last.hash = Some(digest(read));
+                dst.copy_from_slice(read);
+                true
+            });
+        }
+        if through_copy() {
+            return with_title(self.memory, size, |tiled| {
+                last.hash = Some(digest(tiled));
+                self.keep_whole(tiled);
+                dst.copy_from_slice(tiled);
+                true
+            });
+        }
+        // SAFETY: `committed(self.memory, size)` holds while `_mapped` is held.
+        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        last.hash = Some(digest(tiled));
+        self.keep_whole(tiled);
+        dst.copy_from_slice(tiled);
+        true
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.

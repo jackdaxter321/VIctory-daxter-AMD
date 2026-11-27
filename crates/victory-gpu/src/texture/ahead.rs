@@ -184,7 +184,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
 }
 
-/// The copy queue and its threads, made on first use.
+/// The async compute (Port #15) or copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
     /// Free-threaded.
     struct Queue(ID3D12CommandQueue);
@@ -196,17 +196,23 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
     WORKERS
         .get_or_init(|| {
             let host = crate::host::host()?;
+            let use_compute = super::gpu_detile::on() && super::gpu_detile::pass(host).is_some();
+            let list_type = if use_compute {
+                D3D12_COMMAND_LIST_TYPE_COMPUTE
+            } else {
+                D3D12_COMMAND_LIST_TYPE_COPY
+            };
             // SAFETY: plain object creation.
             let queue: ID3D12CommandQueue = unsafe {
                 host.device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        Type: list_type,
                         ..Default::default()
                     })
                     .ok()?
             };
             for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
+                let worker = Worker::new(&host.device, queue.clone(), list_type, use_compute).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
             Some(Queue(queue))
@@ -220,24 +226,38 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    use_compute: bool,
+    scratch: super::gpu_detile::Scratch,
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
 
 impl Worker {
-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
+    fn new(
+        device: &ID3D12Device,
+        queue: ID3D12CommandQueue,
+        list_type: D3D12_COMMAND_LIST_TYPE,
+        use_compute: bool,
+    ) -> windows::core::Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(list_type)?;
             let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                device.CreateCommandList(0, list_type, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            Ok(Worker {
+                queue,
+                allocator,
+                list,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                use_compute,
+                scratch: super::gpu_detile::Scratch::new(),
+            })
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -262,17 +282,43 @@ impl Worker {
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        // Port #15: Offload eligible >= 64 KiB tiled textures to Async Compute
+        // detiling on the RX 9070 XT; smaller/linear/exotic jobs use CPU detile.
+        let gpu_plan = if self.use_compute {
+            crate::host::host().and_then(|host| {
+                self.scratch.prepare_batch(host, jobs, |j| &j.staging)
+            })
+        } else {
+            None
+        };
+        for (idx, job) in jobs.iter().enumerate() {
+            let handled_on_gpu = gpu_plan
+                .as_ref()
+                .is_some_and(|plan| plan.plans.get(idx).and_then(|o| *o).is_some());
+            if !handled_on_gpu {
+                job.staging.refresh();
+            }
         }
         // SAFETY: this worker's allocator and list, whose last submission has
-        // run; the jobs hold what the list names until after the wait.
+        // run; the jobs and `self.scratch` hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
+            if let Some(plan) = &gpu_plan {
+                plan.record_dispatches(&self.list, jobs, |j| &j.staging);
+                for (idx, job) in jobs.iter().enumerate() {
+                    if let Some(slot) = plan.plans.get(idx).and_then(|o| *o) {
+                        plan.record_copy(&self.list, slot, &job.staging, &job.copy.texture);
+                    } else {
+                        job.record(&self.list);
+                    }
+                }
+                plan.finish_copies(&self.list);
+            } else {
+                for job in jobs {
+                    job.record(&self.list);
+                }
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
