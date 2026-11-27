@@ -10006,6 +10006,107 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Display presentation mode toggled at runtime via F11 (Borderless),
+/// F10 / Alt+Enter (Exclusive Fullscreen), or F9 (Cycle all three), or at
+/// startup via `VICTORY_FULLSCREEN=borderless|exclusive|windowed`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DisplayMode {
+    Windowed,
+    Borderless,
+    Exclusive,
+}
+
+impl DisplayMode {
+    fn startup() -> Self {
+        match std::env::var("VICTORY_FULLSCREEN")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("borderless" | "1" | "true") => DisplayMode::Borderless,
+            Some("exclusive" | "fullscreen") => DisplayMode::Exclusive,
+            _ => DisplayMode::Windowed,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DisplayMode::Windowed => "Windowed",
+            DisplayMode::Borderless => "Borderless Fullscreen",
+            DisplayMode::Exclusive => "Exclusive Fullscreen",
+        }
+    }
+}
+
+/// Custom Win32 message dispatched to the `victory-window` thread so style/rect
+/// changes happen safely on the thread that owns the HWND (zero cross-thread deadlock).
+const WM_APP_DISPLAY_MODE: u32 = WM_APP + 1;
+const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+
+/// Edge-triggered hotkey detector for display mode switching (only when our window is foreground).
+#[derive(Default)]
+struct DisplayKeys {
+    f9: bool,
+    f10: bool,
+    f11: bool,
+    alt_enter: bool,
+}
+
+impl DisplayKeys {
+    fn poll(&mut self, hwnd: HWND, current: DisplayMode) -> Option<DisplayMode> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_F9, VK_F10, VK_F11, VK_MENU, VK_RETURN,
+        };
+        // SAFETY: plain foreground window query.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            self.f9 = false;
+            self.f10 = false;
+            self.f11 = false;
+            self.alt_enter = false;
+            return None;
+        }
+        let down = |vk: u16| -> bool {
+            // SAFETY: plain async key query.
+            unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        };
+        let f9 = down(VK_F9);
+        let f10 = down(VK_F10);
+        let f11 = down(VK_F11);
+        let alt_enter = down(VK_MENU) && down(VK_RETURN);
+
+        let pressed_f9 = f9 && !self.f9;
+        let pressed_f10 = f10 && !self.f10;
+        let pressed_f11 = f11 && !self.f11;
+        let pressed_alt_enter = alt_enter && !self.alt_enter;
+
+        self.f9 = f9;
+        self.f10 = f10;
+        self.f11 = f11;
+        self.alt_enter = alt_enter;
+
+        if pressed_f11 {
+            Some(match current {
+                DisplayMode::Borderless => DisplayMode::Windowed,
+                _ => DisplayMode::Borderless,
+            })
+        } else if pressed_f10 || pressed_alt_enter {
+            Some(match current {
+                DisplayMode::Exclusive => DisplayMode::Windowed,
+                _ => DisplayMode::Exclusive,
+            })
+        } else if pressed_f9 {
+            Some(match current {
+                DisplayMode::Windowed => DisplayMode::Borderless,
+                DisplayMode::Borderless => DisplayMode::Exclusive,
+                DisplayMode::Exclusive => DisplayMode::Windowed,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -10021,6 +10122,84 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    display_mode: DisplayMode,
+    display_keys: DisplayKeys,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if self.display_mode == DisplayMode::Exclusive {
+            // DXGI requires leaving exclusive fullscreen before releasing the swap chain.
+            // SAFETY: live swap chain.
+            let _ = unsafe { self.swap_chain.SetFullscreenState(false, None) };
+        }
+    }
+}
+
+impl Presenter {
+    fn set_display_mode(&mut self, target: DisplayMode) {
+        // Sync if Windows/Alt+Tab already exited exclusive fullscreen behind our back.
+        if self.display_mode == DisplayMode::Exclusive {
+            let mut fs = windows::core::BOOL(0);
+            // SAFETY: live swap chain.
+            if unsafe { self.swap_chain.GetFullscreenState(Some(&mut fs), None) }.is_ok() && !fs.as_bool() {
+                self.display_mode = DisplayMode::Windowed;
+            }
+        }
+        if target == self.display_mode {
+            return;
+        }
+        let prev = self.display_mode;
+        // Drain all in-flight GPU work so no back buffer is held across mode/resize changes.
+        settle_now(WHY_SYNC);
+        // SAFETY: live swap chain & HWND; GPU is idle.
+        unsafe {
+            match (prev, target) {
+                (DisplayMode::Exclusive, DisplayMode::Windowed) => {
+                    if let Err(e) = self.swap_chain.SetFullscreenState(false, None) {
+                        tracing::warn!(error = %e, "could not leave exclusive fullscreen");
+                        return;
+                    }
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(0), LPARAM(0));
+                }
+                (DisplayMode::Exclusive, DisplayMode::Borderless) => {
+                    if let Err(e) = self.swap_chain.SetFullscreenState(false, None) {
+                        tracing::warn!(error = %e, "could not leave exclusive fullscreen");
+                        return;
+                    }
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
+                }
+                (_, DisplayMode::Exclusive) => {
+                    if let Err(e) = self.swap_chain.SetFullscreenState(true, None) {
+                        tracing::warn!(error = %e, "could not enter exclusive fullscreen (falling back to borderless)");
+                        let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
+                        self.display_mode = DisplayMode::Borderless;
+                        return;
+                    }
+                }
+                (_, DisplayMode::Borderless) => {
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
+                }
+                (_, DisplayMode::Windowed) => {
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if let Err(e) = self.swap_chain.ResizeBuffers(
+                BUFFERS,
+                self.width,
+                self.height,
+                self.format,
+                SWAP_CHAIN_FLAGS,
+            ) {
+                tracing::warn!(error = %e, mode = target.label(), "swap chain resize after display mode change failed");
+            }
+        }
+        self.display_mode = target;
+        tracing::info!(
+            mode = target.label(),
+            "display mode switched (F11: Borderless, F10/Alt+Enter: Exclusive, F9: Cycle)"
+        );
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10504,6 +10683,9 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        if let Some(target_mode) = p.display_keys.poll(p.hwnd, p.display_mode) {
+            p.set_display_mode(target_mode);
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -10520,7 +10702,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, SWAP_CHAIN_FLAGS)
             };
             match resized {
                 Ok(()) => {
@@ -10775,16 +10957,25 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: SWAP_CHAIN_FLAGS.0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            // Disable DXGI's automatic Alt+Enter so our thread-safe hotkey handler
+            // drains GPU work cleanly before toggling exclusive/borderless fullscreen.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                "presenting to a window (F11: Borderless Fullscreen, F10/Alt+Enter: Exclusive Fullscreen, F9: Cycle)"
+            );
             self.log_video_memory("right after the swap chain is made");
-            Ok(Presenter {
+            let mut made = Presenter {
                 swap_chain,
                 width,
                 height,
@@ -10795,7 +10986,14 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
-            })
+                display_mode: DisplayMode::Windowed,
+                display_keys: DisplayKeys::default(),
+            };
+            let initial = DisplayMode::startup();
+            if initial != DisplayMode::Windowed {
+                made.set_display_mode(initial);
+            }
+            Ok(made)
         }
     }
 }
@@ -11352,6 +11550,73 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_APP_DISPLAY_MODE {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        thread_local! {
+            static SAVED: std::cell::RefCell<Option<(i32, i32, RECT)>> = const { std::cell::RefCell::new(None) };
+        }
+        let borderless = wparam.0 != 0;
+        // SAFETY: runs on the `victory-window` thread that owns `hwnd`.
+        unsafe {
+            if borderless {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                SAVED.with(|s| {
+                    let mut s = s.borrow_mut();
+                    if s.is_none() {
+                        *s = Some((style, ex_style, rect));
+                    }
+                });
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    let r = info.rcMonitor;
+                    let borderless_style = (style
+                        & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as i32)
+                        | WS_POPUP.0 as i32;
+                    let borderless_ex = ex_style
+                        & !(WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0 | WS_EX_WINDOWEDGE.0) as i32;
+                    SetWindowLongW(hwnd, GWL_STYLE, borderless_style);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, borderless_ex);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                let saved = SAVED.with(|s| s.borrow_mut().take());
+                let (style, ex_style, r) = saved.unwrap_or_else(|| {
+                    let mut r = RECT { left: 100, top: 100, right: 1380, bottom: 820 };
+                    let _ = AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false);
+                    ((WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as i32, 0, r)
+                });
+                SetWindowLongW(hwnd, GWL_STYLE, style | WS_VISIBLE.0 as i32);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
