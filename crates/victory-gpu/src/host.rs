@@ -10039,10 +10039,25 @@ impl DisplayMode {
     }
 }
 
-/// Custom Win32 message dispatched to the `victory-window` thread so style/rect
-/// changes happen safely on the thread that owns the HWND (zero cross-thread deadlock).
+/// Custom Win32 messages dispatched to the `victory-window` thread so style/rect
+/// AND DXGI `SetFullscreenState`/`ResizeBuffers` calls run on the thread that
+/// owns the HWND (preventing DXGI cross-thread `SendMessageW` deadlocks!).
 const WM_APP_DISPLAY_MODE: u32 = WM_APP + 1;
+const WM_APP_EXCLUSIVE: u32 = WM_APP + 2;
 const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+
+struct ExclusiveReq {
+    swap_chain: IDXGISwapChain3,
+    enter: bool,
+    after_borderless: bool,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    reply: std::sync::mpsc::Sender<windows::core::Result<()>>,
+}
+
+// SAFETY: `IDXGISwapChain3` is a free-threaded COM proxy sent to the HWND owner thread.
+unsafe impl Send for ExclusiveReq {}
 
 /// Edge-triggered hotkey detector for display mode switching (only when our window is foreground).
 #[derive(Default)]
@@ -10130,13 +10145,41 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         if self.display_mode == DisplayMode::Exclusive {
             // DXGI requires leaving exclusive fullscreen before releasing the swap chain.
-            // SAFETY: live swap chain.
-            let _ = unsafe { self.swap_chain.SetFullscreenState(false, None) };
+            // Dispatch onto the HWND-owning window thread so it never deadlocks.
+            let _ = self.run_exclusive_on_window_thread(false, false);
         }
     }
 }
 
 impl Presenter {
+    fn run_exclusive_on_window_thread(&self, enter: bool, after_borderless: bool) -> windows::core::Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = Box::new(ExclusiveReq {
+            swap_chain: self.swap_chain.clone(),
+            enter,
+            after_borderless,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            reply: tx,
+        });
+        let raw = Box::into_raw(req);
+        // SAFETY: `window_proc` takes ownership of `raw` via `Box::from_raw` on `WM_APP_EXCLUSIVE`.
+        let posted = unsafe { PostMessageW(Some(self.hwnd), WM_APP_EXCLUSIVE, WPARAM(0), LPARAM(raw as isize)) };
+        if let Err(e) = posted {
+            // SAFETY: `PostMessageW` failed, so we still own `raw`.
+            unsafe { drop(Box::from_raw(raw)) };
+            return Err(e);
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!("timed out waiting for exclusive fullscreen transition on window thread");
+                Err(windows::core::Error::empty())
+            }
+        }
+    }
+
     fn set_display_mode(&mut self, target: DisplayMode) {
         // Sync if Windows/Alt+Tab already exited exclusive fullscreen behind our back.
         if self.display_mode == DisplayMode::Exclusive {
@@ -10150,43 +10193,30 @@ impl Presenter {
             return;
         }
         let prev = self.display_mode;
-        // Drain all in-flight GPU work so no back buffer is held across mode/resize changes.
+        // Drain all in-flight GPU work and reset present lists so zero back-buffer
+        // references remain alive across any fullscreen or resize transition.
         settle_now(WHY_SYNC);
-        // SAFETY: live swap chain & HWND; GPU is idle.
+        self.copy.reset();
+        for (list, _) in &self.ahead {
+            list.reset();
+        }
+        // SAFETY: live HWND; GPU is idle; all DXGI fullscreen calls run on `victory-window`.
         unsafe {
             match (prev, target) {
                 (DisplayMode::Exclusive, DisplayMode::Windowed) => {
-                    if let Err(e) = self.swap_chain.SetFullscreenState(false, None) {
-                        tracing::warn!(error = %e, "could not leave exclusive fullscreen");
+                    if let Err(e) = self.run_exclusive_on_window_thread(false, false) {
+                        tracing::warn!(error = %e, "could not leave true exclusive fullscreen");
                         return;
                     }
-                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(0), LPARAM(0));
                 }
                 (DisplayMode::Exclusive, DisplayMode::Borderless) => {
-                    if let Err(e) = self.swap_chain.SetFullscreenState(false, None) {
-                        tracing::warn!(error = %e, "could not leave exclusive fullscreen");
+                    if let Err(e) = self.run_exclusive_on_window_thread(false, true) {
+                        tracing::warn!(error = %e, "could not leave true exclusive fullscreen");
                         return;
                     }
-                    let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
                 }
                 (_, DisplayMode::Exclusive) => {
-                    // True hardware Exclusive Fullscreen (FSE): match closest native
-                    // monitor mode for our swap-chain dimensions at highest refresh rate,
-                    // switch target mode via `ResizeTarget`, then engage `SetFullscreenState`.
-                    let output = self.swap_chain.GetContainingOutput().ok();
-                    if let Some(ref out) = output {
-                        let req = DXGI_MODE_DESC {
-                            Width: self.width,
-                            Height: self.height,
-                            Format: self.format,
-                            ..Default::default()
-                        };
-                        let mut matched = DXGI_MODE_DESC::default();
-                        if out.FindClosestMatchingMode(&req, &mut matched, None).is_ok() {
-                            let _ = self.swap_chain.ResizeTarget(&matched);
-                        }
-                    }
-                    if let Err(e) = self.swap_chain.SetFullscreenState(true, output.as_ref()) {
+                    if let Err(e) = self.run_exclusive_on_window_thread(true, false) {
                         tracing::warn!(error = %e, "could not enter true exclusive fullscreen (falling back to borderless)");
                         let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
                         self.display_mode = DisplayMode::Borderless;
@@ -10199,15 +10229,6 @@ impl Presenter {
                 (_, DisplayMode::Windowed) => {
                     let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(0), LPARAM(0));
                 }
-            }
-            if let Err(e) = self.swap_chain.ResizeBuffers(
-                BUFFERS,
-                self.width,
-                self.height,
-                self.format,
-                SWAP_CHAIN_FLAGS,
-            ) {
-                tracing::warn!(error = %e, mode = target.label(), "swap chain resize after display mode change failed");
             }
         }
         self.display_mode = target;
@@ -11560,69 +11581,43 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
-extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if message == WM_APP_DISPLAY_MODE {
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        };
-        thread_local! {
-            static SAVED: std::cell::RefCell<Option<(i32, i32, RECT)>> = const { std::cell::RefCell::new(None) };
-        }
-        let borderless = wparam.0 != 0;
-        // SAFETY: runs on the `victory-window` thread that owns `hwnd`.
-        unsafe {
-            if borderless {
-                let style = GetWindowLongW(hwnd, GWL_STYLE);
-                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                let mut rect = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut rect);
-                SAVED.with(|s| {
-                    let mut s = s.borrow_mut();
-                    if s.is_none() {
-                        *s = Some((style, ex_style, rect));
-                    }
-                });
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    let r = info.rcMonitor;
-                    let borderless_style = (style
-                        & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as i32)
-                        | WS_POPUP.0 as i32;
-                    let borderless_ex = ex_style
-                        & !(WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0 | WS_EX_WINDOWEDGE.0) as i32;
-                    SetWindowLongW(hwnd, GWL_STYLE, borderless_style);
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, borderless_ex);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOP),
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-                    );
+fn apply_window_style(hwnd: HWND, borderless: bool) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    thread_local! {
+        static SAVED: std::cell::RefCell<Option<(i32, i32, RECT)>> = const { std::cell::RefCell::new(None) };
+    }
+    // SAFETY: runs on the `victory-window` thread that owns `hwnd`.
+    unsafe {
+        if borderless {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            SAVED.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.is_none() {
+                    *s = Some((style, ex_style, rect));
                 }
-            } else {
-                let saved = SAVED.with(|s| s.borrow_mut().take());
-                let (style, ex_style, r) = saved.unwrap_or_else(|| {
-                    let mut r = RECT { left: 100, top: 100, right: 1380, bottom: 820 };
-                    let _ = AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false);
-                    ((WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as i32, 0, r)
-                });
-                SetWindowLongW(hwnd, GWL_STYLE, style | WS_VISIBLE.0 as i32);
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
+            });
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                let borderless_style = (style
+                    & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as i32)
+                    | WS_POPUP.0 as i32;
+                let borderless_ex = ex_style
+                    & !(WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0 | WS_EX_WINDOWEDGE.0) as i32;
+                SetWindowLongW(hwnd, GWL_STYLE, borderless_style);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, borderless_ex);
                 let _ = SetWindowPos(
                     hwnd,
-                    Some(HWND_NOTOPMOST),
+                    Some(HWND_TOP),
                     r.left,
                     r.top,
                     r.right - r.left,
@@ -11630,7 +11625,84 @@ extern "system" fn window_proc(
                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 );
             }
+        } else {
+            let saved = SAVED.with(|s| s.borrow_mut().take());
+            let (style, ex_style, r) = saved.unwrap_or_else(|| {
+                let mut r = RECT { left: 100, top: 100, right: 1380, bottom: 820 };
+                let _ = AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false);
+                ((WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as i32, 0, r)
+            });
+            SetWindowLongW(hwnd, GWL_STYLE, style | WS_VISIBLE.0 as i32);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
         }
+    }
+}
+
+extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_APP_DISPLAY_MODE {
+        apply_window_style(hwnd, wparam.0 != 0);
+        return LRESULT(0);
+    }
+    if message == WM_APP_EXCLUSIVE && lparam.0 != 0 {
+        // SAFETY: `lparam` was allocated with `Box::into_raw` by `run_exclusive_on_window_thread`,
+        // and we are now executing on the `victory-window` thread that owns `hwnd`.
+        let req = unsafe { Box::from_raw(lparam.0 as *mut ExclusiveReq) };
+        let res = unsafe {
+            if req.enter {
+                let output = req.swap_chain.GetContainingOutput().ok();
+                let r = req.swap_chain.SetFullscreenState(true, output.as_ref());
+                if r.is_ok() {
+                    if let Some(ref out) = output {
+                        let desired = DXGI_MODE_DESC {
+                            Width: req.width,
+                            Height: req.height,
+                            Format: req.format,
+                            ..Default::default()
+                        };
+                        let mut matched = DXGI_MODE_DESC::default();
+                        if out.FindClosestMatchingMode(&desired, &mut matched, None).is_ok() {
+                            let _ = req.swap_chain.ResizeTarget(&matched);
+                        }
+                    }
+                    let _ = req.swap_chain.ResizeBuffers(
+                        BUFFERS,
+                        req.width,
+                        req.height,
+                        req.format,
+                        SWAP_CHAIN_FLAGS,
+                    );
+                }
+                r
+            } else {
+                let r = req.swap_chain.SetFullscreenState(false, None);
+                if r.is_ok() {
+                    let _ = req.swap_chain.ResizeBuffers(
+                        BUFFERS,
+                        req.width,
+                        req.height,
+                        req.format,
+                        SWAP_CHAIN_FLAGS,
+                    );
+                    apply_window_style(hwnd, req.after_borderless);
+                }
+                r
+            }
+        };
+        let _ = req.reply.send(res);
         return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
