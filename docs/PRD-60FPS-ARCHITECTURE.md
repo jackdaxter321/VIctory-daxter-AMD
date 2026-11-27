@@ -433,3 +433,111 @@ Every port MUST satisfy all five gates before being defaulted ON in `scripts/pla
 3. **30-Minute Open-World Soak Test (32 GB RAM / 16 GB VRAM):** Zero crashes/device removals, `ws_mib <= 22 GB`, `priv_mib <= 28 GB`, `vram_used_mib <= 85%` of budget, `Pages Output/sec == 0`, `gpu_textures_mib >= 3,500 MiB`.
 4. **State-Aware Telemetry Verification:** Measured independently across `[MENU]` (`draws < 100`), `[SCENE]` (`100..3500`), and `[WORLD]` (`>= 3500`) using `ram_census.txt` X-ray stage breakdowns (`ask_ms`, `stale_ms`, `front_ms`, `snap_ms`, `snap_mb`, `card_ms`, `heaps_ms`, `back_ms`).
 5. **Hardware Note (Ryzen 7 5700X vs. 16-Core CPUs):** On 8C/16T CPUs, every new async stage MUST respect the total active thread budget (`<= 14–16` runnable threads combined with GTA 6's ~6–8 threads, with `spin_us = 0`) so helper threads never starve game threads.
+
+---
+
+## 6. Phase 2 Roadmap: Breaking `31.4 FPS` → `45–60 FPS` (Post-Sprint Audit & Ports #26–#30)
+
+All original Phase 1 ports (**#8B, #9, #10, #11, #12A, #13B/C, #14A/B, #15, #16, #17, #19, #20, #22, #23, #24A–G, #25**) are now **DONE & LIVE-TESTED** (`PID 424`, commit `f642f4c`).
+
+### 6.1 Measured `PID 424` Baseline (`31.2–31.4 FPS`, 100% Lossless, `~4,000–4,374` Draws)
+- **Progress Achieved:** Open-world FPS jumped from **`23.4–24.6 FPS` (`40.7–42.8 ms`) → `31.2–31.4 FPS` (`31.9–32.0 ms`)** (**`+7 to +8 FPS`**, `-9 to -11 ms`), `gap` dropped `14.5 → 10.5 ms`, `cpu_prep_ms` dropped `27.0 → 20.8–21.5 ms`, `reclaimed_slots` jumped `0 → 37,530` (`free_phys` `+1.5 GB`), `tex_ms` dropped to `0.7–0.9 ms`, and `gpu_wait_ms` remains **`0.0 ms`** (still 100% CPU-bound on Ryzen 7 5700X).
+- **Exact Remaining `31.9 ms` Wall-Clock Budget (to reach `16.6 ms` = 60 FPS, we must shave `~15.3 ms`):**
+  1. **`cpu_prep_ms = 21.2 ms` (`victory-submit`, 66% of frame time):**
+     - `copy_ms = 6.5 ms` (`~20 MB/frame` copied from 9 `Scattered` dynamic buffers in `hot_copies.txt`)
+     - `ask_ms = 4.8 ms` (`ntdll+0x168454` `GetWriteWatch` kernel syscalls = **`27.5%`** of `victory-submit` self time)
+     - `def_ms = 3.0 ms` (`run_deferred` + `prepare_prelude`)
+     - `pre_ms = 1.6 ms`, `card_ms = 1.5 ms`, `heaps_ms = 1.3 ms`, `stale_ms = 1.2 ms`, `tex_ms = 0.9 ms`, `snap_ms = 0.4 ms`
+  2. **`gap = 10.7 ms` (`victory-list` + GTA 6 title threads, 34% of frame time):**
+     - `victory-list-*` (`36.4 CPU-s` across 6 threads, `65.4%` active): `State::tables` (`13.7%`), `win32u+0x60e4` (`8.0%`), `shadow::lookup_ex` (`5.3%`), `keep_ref` (`3.3%`), `d3d12+0x2419` (`3.1%`), `resource::hosted` (`3.1%`)
+     - `(title-thread)` (`37.1 CPU-s`): GTA 6 hot spin/loop at `+0x4fb0c03` (`15.4%`) + software Opus audio decode `opus_pure` (`9.2%`)
+
+---
+
+### 6.2 Phase 2 Risk-vs-Reward Matrix (Ports #26–#30)
+
+| Priority | Status | Port | Improvement | Predicted Boost (`ms` / `FPS`) | Complexity | Risk of Perf / Stability Regression | Risk of Graphical Glitches |
+|---:|---|---|---|---|---|---|---|
+| **P2-#1** | **PENDING** | **Port #28** | Parallel `GetWriteWatch` (`ask_once`) + Adaptive Watch Skipping (`ask_ms = 4.8 ms`) | **`-2.0 to -3.5 ms`** (`+2.5 to +4 FPS` → **`34–35 FPS`**) | **Low–Medium** | **Low** (parallel kernel queries on disjoint VAD ranges; kill-switchable & live-tunable) | **None** |
+| **P2-#2** | **PENDING** | **Port #27** | `victory-list` Phase 3: Eliminate `win32u+0x60e4` (`8.0%`) + Cached `FreshTable` Views + AVX2 `RecordHash` (`gap = 10.7 ms`) | **`-2.5 to -4.5 ms`** (`+3 to +5 FPS` → **`37–40 FPS`**) | **Medium** | **Low–Medium** (localized to `victory-list`, no cross-submission races) | **Very Low** |
+| **P2-#3** | **PENDING** | **Port #30** | Async `victory-apu` Opus Audio Thread + Title `+0x4fb0c03` Spin Audit (`(title-thread)` `37.1 CPU-s`) | **`-1.0 to -2.5 ms`** (`+1 to +3 FPS` → **`39–43 FPS`**) | **Low–Medium** | **Low** (isolated to `victory-hle::modules::apu`, zero GPU state touched) | **None** |
+| **P2-#4** | **PENDING** | **Port #26** | **2-Stage Pipelined `victory-submit`** (Overlap Stage 1 `ask_once` + `refresh_front` of Sub `N+1` behind Stage 2 `prelude` + `card_before` + `Execute` of Sub `N`) | **`-4.0 to -7.0 ms`** (`+6 to +11 FPS` → **`45–52 FPS`**) | **High** | **Medium–High** (strict Stage 1→Stage 2 shadow-buffer & `GetWriteWatch` ordering; must prevent `N+1` clobbering `N`'s staging bytes) | **Medium** (torn/stale uniform or vertex reads if `N+1` refresh races `N` send; mitigated via `SEND_OWN` + shadow handoff fences) |
+| **P2-#5** | **PENDING** | **Port #29** | Top-9 `Scattered` Dynamic Buffer Contiguity / Zero-Copy (`copy_ms = 6.5 ms` / `20 MB/frame`) | **`-4.0 to -5.5 ms`** (`+8 to +12 FPS` → **`54–62+ FPS`**) | **Very High** | **High** (touches `xmem` `CopyPageMappingsBatchX` / GTA 6 ring allocator; risk of `DXGI_ERROR_DEVICE_REMOVED` if sparse pages enter `OpenExistingHeap`) | **Medium–High** (ring-buffer overwrite races if triple-buffering fence isn't exact) |
+
+---
+
+### 6.3 Detailed Engineering Specifications (Ports #26–#30)
+
+#### Port #28: Parallel `GetWriteWatch` (`ask_ms = 4.8 ms`, `27.5%` of `victory-submit`)
+- **Problem:** `ntdll.dll+0x168454` (`GetWriteWatch`) is now the single largest self-time leaf on `victory-submit` (`27.5%` self, **`4.8–5.2 ms/frame`** serially across ~18 submissions/frame).
+- **Architectural Design:**
+  1. Partition `batch.ask_ranges` into 2–4 disjoint virtual-address chunks (by `xmem` region / 256 MiB boundary) and issue `GetWriteWatch` in parallel across `victory-wide` workers (disjoint VADs parallelize cleanly in the Windows kernel).
+  2. Skip `GetWriteWatch` on shadows already promoted to `oracle` GPU-only or `in_place`, and batch adjacent ranges within the same `VirtualAlloc` region into one syscall.
+- **Predicted Boost:** **`-2.0 to -3.5 ms`** off `cpu_prep_ms` (`+2.5 to +4 FPS`).
+- **Complexity:** **Low–Medium** (self-contained in `crates/victory-gpu/src/watch.rs`, 1–2 hours).
+- **Risk of Making Things Worse:** **Low** (if Windows kernel serializes VAD locks on one region, falls back to 1 thread cleanly; live A/B via `ask_parallel=0|1`).
+- **Risk of Graphical Glitches:** **None** (exact same dirty-page set collected).
+- **Files:** `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/live.rs`.
+
+#### Port #27: `victory-list` Phase 3 — Eliminate `win32u+0x60e4` (`8.0%`) + `State::tables` (`13.7%`) + `lookup_ex` (`5.3%`)
+- **Problem:** Even after Port #24A–G dropped `gap` from `14.5 → 10.5 ms`, `victory-list-*` still burns `36.4 CPU-s` (`65.4%` active) with `State::tables` (`13.7%`), `win32u+0x60e4` (`8.0%`), `lookup_ex` (`5.3%`), `keep_ref` (`3.3%`), and `d3d12+0x2419` (`3.1%`).
+- **Architectural Design:**
+  1. **Eliminate remaining `win32u+0x60e4` (`8.0%`):** Pool `shadow::exact` buffers and oversized `HostList::scratch` chunks so `victory-list` stops calling `CreateCommittedResource` + `MakeResident` mid-frame.
+  2. **Cache decoded `(ResourceType, View)` entries inside `FreshTable`:** When `fresh_tables.get_mut(&key)` hits but `list.epoch()` changed, iterate cached views directly instead of re-reading descriptor memory and calling `descriptor::view()` + `placed_texture()` per slot.
+  3. **Fast-path `defer_refresh` dedup (`HashMap::insert` `2.0%`):** Keep a small 8-entry MRU array on `Deferred` before probing `deferred.refreshed` `HashMap` (most draws in a batch touch the exact same 4–8 buffers!).
+  4. **Extend `LOOSE_SPAN` to handle unsized/sub-4 MiB hits** and audit why `lookup_ex` still took `5.3%` (e.g. `found_loose_span` cache-line misses or `overlaps_buf` false positives on large buffer-adjacent windows).
+- **Predicted Boost:** **`-2.5 to -4.5 ms`** off `gap` (`10.7 → 6.5–8.0 ms`, `+3 to +5 FPS`).
+- **Complexity:** **Medium** (localized to `draw.rs`, `shadow.rs`, `host.rs`; zero cross-submission ordering changes).
+- **Risk of Making Things Worse:** **Low–Medium** (pool caps prevent RAM bloat; kill-switchable).
+- **Risk of Graphical Glitches:** **Very Low** (`FreshTable` key already hashes all `n` descriptor words; cached views are immutable for that key).
+- **Files:** `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/host.rs`.
+
+#### Port #30: Async `victory-apu` Software Opus Audio Offload & Title `+0x4fb0c03` Audit
+- **Problem:** `(title-thread)` burns **`37.1 CPU-s`** on the 5700X's 8 cores — **`9.2%`** of all title-thread CPU is pure software `opus_pure::decoder::OpusDecoder::decode_native` running synchronously inside `XApuEnqueueCommand`, and **`15.4%`** is concentrated at a single title instruction `victory-image-b99f876b74d4a77f.dll+0x4fb0c03`!
+- **Architectural Design:**
+  1. Offload `opus_pure` packet decoding in `crates/victory-hle/src/modules/apu.rs` to a dedicated low-latency `victory-apu` worker thread (or pool of 2) so GTA 6's audio submission thread returns immediately instead of burning CPU decoding CELT/MDCT/SILK frames inline.
+  2. Disassemble `victory-image-b99f876b74d4a77f.dll+0x4fb0c03` live to determine whether it is a busy-wait spin loop (missing `SwitchToThread`/wait yielding), an unpatched redundant write site (`Port #9`), or genuine game simulation.
+- **Predicted Boost:** **`-1.0 to -2.5 ms`** off `gap` on 8C/16T CPUs (`+1 to +3 FPS`, plus more CPU headroom for `victory-list` / `victory-submit`).
+- **Complexity:** **Low–Medium** (self-contained in `victory-hle/src/modules/apu.rs`).
+- **Risk of Making Things Worse:** **Low** (must keep APU completion flags/ring pointers ordered so audio never crackles or stalls).
+- **Risk of Graphical Glitches:** **None** (audio-only subsystem).
+- **Files:** `crates/victory-hle/src/modules/apu.rs`.
+
+#### Port #26: 2-Stage Pipelined `victory-submit` (`cpu_prep_ms = 21.2 ms` Wall-Breaker)
+- **Problem:** Even with every individual stage optimized, `victory-submit` (`Lane::serve` → `Host::submit`) is a **single serial thread** executing 7 stages back-to-back (~18 times/frame = `21.2 ms/frame`):
+  - **Stage 1 (CPU Memory / Watch):** `ask_once` (`4.8 ms`) + `stale_under_flights` (`1.2 ms`) + `refresh_front` (`7.0 ms`) = **`~13.0 ms`**
+  - **Stage 2 (Deferred / D3D12 / GPU Send):** `run_deferred` (`3.0 ms`) + `record_prelude` & `batch.fills` (`1.6 ms`) + `snapshots` (`0.4 ms`) + `card_before` (`1.5 ms`) + `heaps` (`1.3 ms`) + `ExecuteCommandLists` (`~0.5 ms`) = **`~8.3 ms`**
+- **Architectural Design:**
+  1. Split `Lane::serve` (`queue/behind.rs`) + `Host::submit` (`host.rs`) into two pipelined threads connected by a bounded 1-deep handoff channel (`PreparedSub`):
+     - **Thread A (`victory-submit-watch` — Stage 1):** Runs `ask_once` + `refresh_front` for submission **`N+1`** *while* Thread B is recording preludes, building `card_before`, waiting for heaps, and calling `ExecuteCommandLists` for submission **`N`**!
+     - **Thread B (`victory-submit-exec` — Stage 2):** Consumes `PreparedSub` in exact order and runs `run_deferred`, `record_prelude`, `snapshots`, `card_before`, `make_waiting`, and `ExecuteCommandLists`.
+  2. **Strict Correctness Barriers (Mandatory):**
+     - `N+1` Stage 1 may ONLY overlap `N` Stage 2 when `N+1` has no `late_blocked` / `WHY_SYNC` / `Present` barrier AND `N`'s `send::take` (`VICTORY_SEND_OWN=1`) has already copied out any overlapping `Shadow` CPU-side bytes (or `N+1` defers refreshing any `Shadow` still referenced by `N`'s pending `card_before` until Stage 2 signals `send_taken`!).
+     - `ask_once` remains strictly ordered on Thread A (`N` before `N+1`), so `GetWriteWatch` dirty pages are never misattributed.
+- **Predicted Boost:** **`-4.0 to -7.0 ms`** directly off `cpu_prep_ms` (`21.2 → 14.5–17.0 ms`, **`+6 to +11 FPS`** → **`38–44 FPS`** alone, **`45–52 FPS`** stacked with Ports #27/#28!).
+- **Complexity:** **High** — requires carefully splitting the ~400-line `Host::submit()` state machine (`host.rs:6150–6560`), guarding `Shadow` CPU staging buffers against `N+1` overwriting `N`'s dirty ranges before `send::take` / `take_snapshots` completes, and handling `Present` / `drain` / `settle` flushes without deadlocks.
+- **Risk of Making Things Worse:** **Medium–High**
+  - *Stability:* Any missed sync on `drain()` / `settle()` / `Present` or lock inversion between Thread A (`victory-submit-watch`) and Thread B (`victory-submit-exec`) can cause deadlocks or frame-order corruption.
+  - *CPU Contention (8C/16T):* Adds 1 active thread, but `victory-submit` only uses 0.60 cores today, so splitting `13 ms` + `8 ms` across 2 threads stays well within 16 hardware threads.
+- **Risk of Graphical Glitches:** **Medium**
+  - If `N+1`'s `refresh_front` overwrites a `Shadow`'s CPU staging buffer before `N`'s `take_snapshots()` or `card_before()` reads it, `N`'s draw sees `N+1`'s newer constants/matrices (1-frame jitter, flickering props, or corrupted UAV diff). *Mitigation:* Track `active_shadows` in `N` Stage 2 and hold `N+1`'s refresh of any colliding shadow until `N` signals `snapshots_and_send_done` (or double-buffer `card_before` handoff); gate behind `VICTORY_PORT_SUBMIT_PIPE=1` (`0` in `-Safe`).
+- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/queue/behind.rs`, `crates/victory-gpu/src/shadow.rs`.
+
+#### Port #29: Top-9 `Scattered` Dynamic Buffer Contiguity / Zero-Copy (`copy_ms = 6.5 ms`)
+- **Problem:** `hot_copies.txt` shows 9 dynamic buffers (`36 MiB`, `25 MiB`, `12 MiB`, `11.6 MiB × 3`, `8 MiB`, `1.5 MiB × 2`) account for ~70% of the remaining `copy_ms = 6.5 ms` (`~20 MB/frame`). All 9 report `cover=Scattered` or `cover=None`, meaning `xmem` mapped them from non-contiguous physical pages via `CopyPageMappingsBatchX`, so `OpenExistingHeapFromFileMapping` cannot open them in-place.
+- **Architectural Design:**
+  1. Instrument `xmem::CopyPageMappingsBatchX` for those exact 9 buffer sizes/addresses to determine whether GTA 6 allocates them as one contiguous physical range (fragmented only by `xmem`'s 64 KiB physical-pool chunking!) or genuinely sparse virtual tables.
+  2. If fragmented by `xmem`'s allocator: add a **contiguous `SEC_COMMIT` slab fast-path** in `xmem.rs` for matching contiguous `XMemAllocatePhysicalPages` + `MapPhysicalPages` runs (`<= 64 MiB`), allowing Port #8B (`OpenExistingHeapFromFileMapping`) to promote them directly to zero-copy in-place!
+- **Predicted Boost:** **`-4.0 to -5.5 ms`** off `copy_ms` (`6.5 → ~1.5 ms`), pushing total frame time below **`16.6 ms` (`60 FPS`!)** when combined with Ports #26–#28!
+- **Complexity:** **Very High** (deep `xmem` virtual/physical allocator surgery + GPU residency safety).
+- **Risk of Making Things Worse:** **High** (`DXGI_ERROR_DEVICE_REMOVED` if a remapped/sparse page enters an opened heap without draining GPU fences first).
+- **Risk of Graphical Glitches:** **Medium–High** (same CPU/GPU ring-buffer overwrite hazards as Port #8).
+- **Files:** `crates/victory-hle/src/modules/xmem.rs`, `crates/victory-gpu/src/inplace.rs`, `crates/victory-gpu/src/port.rs`.
+
+---
+
+### 6.4 Recommended Execution Order (Best Difficulty-to-FPS Path)
+1. **Quick Wins First (Low–Medium Difficulty, ~1–2 hours each, `+6 to +10 FPS` combined → `37–42 FPS`):**
+   - **Port #28** *(Parallel `GetWriteWatch`)* → **Port #27** *(`victory-list` Phase 3: `win32u` + `FreshTable` view cache)* → **Port #30** *(Async Opus audio + `+0x4fb0c03` audit)*.
+2. **Heavy Architectural Push (High / Very High Difficulty → `45–60+ FPS`):**
+   - **Port #26** *(2-Stage Pipelined `victory-submit`)* → **Port #29** *(Top-9 `Scattered` buffer contiguity)* → **Port #16** auto-engages `VICTORY_UP_QUEUE` once GPU-bound!
