@@ -39,6 +39,8 @@ static ASK_SPREAD: AtomicU64 = AtomicU64::new(UNSET);
 static ASK_NORESET: AtomicU64 = AtomicU64::new(UNSET);
 static ASK_EXACT: AtomicU64 = AtomicU64::new(UNSET);
 static RELAY_KEEP_SNAPS: AtomicU64 = AtomicU64::new(UNSET);
+static READ_ORACLE: AtomicU64 = AtomicU64::new(UNSET);
+static SLOT_RECLAIM: AtomicU64 = AtomicU64::new(UNSET);
 
 /// One-shot trigger requested via `zero_trim_now=1`, consumed by `xmem`.
 static ZERO_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -167,6 +169,14 @@ pub(crate) fn relay_keep_snaps() -> Option<bool> {
     opt(&RELAY_KEEP_SNAPS).map(|v| v != 0)
 }
 
+pub(crate) fn read_oracle() -> Option<bool> {
+    opt(&READ_ORACLE).map(|v| v != 0)
+}
+
+pub(crate) fn slot_reclaim() -> Option<bool> {
+    opt(&SLOT_RECLAIM).map(|v| v != 0)
+}
+
 /// Called by `victory-hle::modules::xmem` whenever zero-page trimming finishes.
 pub fn note_zero_trimmed(total_bytes: u64) {
     ZERO_TRIMMED_BYTES.store(total_bytes, Ordering::Relaxed);
@@ -264,6 +274,8 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     let mut a_noreset = UNSET;
     let mut a_exact = UNSET;
     let mut r_keep = UNSET;
+    let mut r_oracle = UNSET;
+    let mut s_reclaim = UNSET;
     let mut reclaim = false;
     let mut zero_trim = false;
 
@@ -301,6 +313,8 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
             "ask_noreset" => a_noreset = val,
             "ask_exact" => a_exact = val,
             "relay_keep_snaps" => r_keep = val,
+            "read_oracle" => r_oracle = val,
+            "slot_reclaim" => s_reclaim = val,
             "reclaim_now" if val != 0 => reclaim = true,
             "zero_trim_now" if val != 0 => zero_trim = true,
             _ => {}
@@ -328,6 +342,8 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     ASK_NORESET.store(a_noreset, Ordering::Relaxed);
     ASK_EXACT.store(a_exact, Ordering::Relaxed);
     RELAY_KEEP_SNAPS.store(r_keep, Ordering::Relaxed);
+    READ_ORACLE.store(r_oracle, Ordering::Relaxed);
+    SLOT_RECLAIM.store(s_reclaim, Ordering::Relaxed);
     TUNE_REVISION.fetch_add(1, Ordering::Relaxed);
     (reclaim, zero_trim)
 }
@@ -383,6 +399,9 @@ pub(crate) fn poll_tune() {
     }
     if zero_trim {
         ZERO_TRIM_REQUESTED.store(true, Ordering::Release);
+    }
+    if read_oracle() == Some(false) {
+        crate::oracle::disarm_all();
     }
 }
 
@@ -462,6 +481,8 @@ pub(crate) fn telemetry_tick() {
     };
 
     if let Some(dir) = victory_dir() {
+        let (oracle_gpu, oracle_bytes, oracle_prom) = crate::oracle::stats();
+        let reclaimed_slots = crate::descriptor::reclaimed_slots();
         let path = dir.join("ram_census.txt");
         let line = format!(
             "pid={} uptime_s={} state={state} fps={fps:.1} frame_ms={frame_ms:.1} draws={draws} subs={subs:.1} \
@@ -476,7 +497,9 @@ pub(crate) fn telemetry_tick() {
              vram_used_mib={} vram_budget_mib={} shared_gpu_used_mib={} shared_gpu_budget_mib={} \
              shadow_total_mib={} loose_windows_mib={} bar_windows_mib={} card_vram_mib={} \
              tex_staging_mib={} staging_pool_mib={} scratch_live_mib={} scratch_spare_mib={} \
-             gpu_textures_mib={} zero_trimmed_mib={} tune_rev={} hot_rev={}\n",
+             gpu_textures_mib={} zero_trimmed_mib={} \
+             oracle_gpu={oracle_gpu} oracle_mb={} oracle_prom={oracle_prom} reclaimed_slots={reclaimed_slots} \
+             tune_rev={} hot_rev={}\n",
             std::process::id(),
             start.elapsed().as_secs(),
             working >> 20,
@@ -497,10 +520,12 @@ pub(crate) fn telemetry_tick() {
             scratch_spare >> 20,
             gpu_textures >> 20,
             zero_trimmed >> 20,
+            oracle_bytes >> 20,
             TUNE_REVISION.load(Ordering::Relaxed),
             crate::hot::revision(),
         );
         let _ = std::fs::write(path, line);
+        let _ = std::fs::write(dir.join("hot_copies.txt"), crate::shadow::hot_copy_report());
     }
 
     let last_log = LAST_LOG.load(Ordering::Relaxed);

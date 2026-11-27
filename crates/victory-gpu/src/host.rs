@@ -5447,6 +5447,9 @@ impl Host {
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
                         shadow.copy_back_done(ranges);
+                        if shadow.pending_empty() {
+                            crate::oracle::maybe_arm(shadow);
+                        }
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -7358,8 +7361,11 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if uploads.is_empty() && twins.is_empty() && states.is_empty() {
+            return None;
+        }
+        let mut syncs = Vec::new();
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
@@ -8081,6 +8087,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
+        let wf = wide_fills();
+        let port_on = crate::port::on();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
@@ -8097,7 +8105,9 @@ impl HostList {
                         batch.refresh_textures();
                     }
                     batch.title_written();
-                    crate::port::copied(dst, src, len);
+                    if port_on {
+                        crate::port::copied(dst, src, len);
+                    }
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
@@ -8118,8 +8128,10 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    crate::port::filled(src, len);
-                    if wide_fills() {
+                    if port_on {
+                        crate::port::filled(src, len);
+                    }
+                    if wf {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
                         continue;
@@ -8152,7 +8164,12 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
-                    batch.add(shadow, *address, *len);
+                    // Port #23: when `refresh_front` covered every step and no
+                    // `GpuWrite` or `title_written` has intervened, this refresh
+                    // is guaranteed already satisfied by `batch.ahead`.
+                    if !batch.front_clean {
+                        batch.add(shadow, *address, *len);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -8462,6 +8479,13 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// Port #23: true from `refresh_spans()` until the first `GpuWrite` or
+    /// `title_written()`. While true, every `Step::Refresh` is guaranteed
+    /// already covered by `ahead` and skipped in O(1) without hashing.
+    front_clean: bool,
+    /// Port #23: 1-entry cache `(key, from, to)` for consecutive `Step::Refresh`
+    /// lookups after `front_clean` drops to false.
+    last_ahead: (usize, usize, usize),
 }
 
 impl Batch {
@@ -8474,6 +8498,8 @@ impl Batch {
         self.fills.clear();
         self.ahead.clear();
         self.front = false;
+        self.front_clean = false;
+        self.last_ahead = (0, 0, 0);
     }
 }
 
@@ -8929,7 +8955,14 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+            return;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key)
+            && from <= address
+            && end <= to
+        {
+            self.last_ahead = (key, from, to);
             return;
         }
         match self.index.get(&key) {
@@ -8949,10 +8982,15 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        self.front_clean = false;
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -8998,6 +9036,8 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.front_clean = false;
+        self.last_ahead = (0, 0, 0);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -9093,6 +9133,8 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        self.front_clean = true;
+        self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

@@ -49,6 +49,7 @@ if ($Build -eq 'diag') {
 }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+    $settings.VICTORY_PORT_ORACLE = '0'; $settings.VICTORY_PORT_HIGH_MB = '0'
     $settings.Remove('VICTORY_WINDOWS_BAR_MB')
     $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
 } else {

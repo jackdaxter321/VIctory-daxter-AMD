@@ -343,6 +343,42 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
+/// Cumulative stale descriptor slots reclaimed by Port #13.
+#[cfg(windows)]
+static RECLAIMED_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn reclaimed_slots() -> u64 {
+    RECLAIMED_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Port #13: Scans live shader-visible view heaps and reclaims stale slots
+/// holding COM references to idle loose windows in `dead_ptrs`.
+#[cfg(windows)]
+pub(crate) fn reclaim_idle_kept(dead_ptrs: &crate::host::ByCopy<()>) -> u64 {
+    if dead_ptrs.is_empty() {
+        return 0;
+    }
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which acquires `SHADER_HEAPS.write()`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.reclaim_idle_kept(dead_ptrs);
+        }
+    }
+    if total > 0 {
+        RECLAIMED_SLOTS.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    }
+    total
+}
+
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {

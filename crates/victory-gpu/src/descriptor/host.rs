@@ -3226,6 +3226,63 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Port #13: Reclaims stale title descriptor slots still retaining idle
+    /// loose-window `ID3D12Resource` references in `self.kept` (which would
+    /// otherwise keep `references(&s.buffer) > 1` and block `let_go_idle()`).
+    /// Only clears slots whose resource is in `dead_ptrs` and that have not
+    /// been read through a draw table within the last 300 frames. Clears both
+    /// `quick` and `made` under `made.lock(slot)` so any future access re-creates
+    /// the descriptor cleanly on demand.
+    pub(crate) fn reclaim_idle_kept(&self, dead_ptrs: &crate::host::ByCopy<()>) -> u64 {
+        if self.sampler || dead_ptrs.is_empty() {
+            return 0;
+        }
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use windows::core::Interface;
+        let now_frame = crate::frame::current();
+        let mut reclaimed = 0u64;
+        for slot in 0..self.count {
+            if let Some(t) = self.tabled.get(slot as usize) {
+                let raw = t.load(Relaxed) & !TABLED_READ;
+                if raw != 0 && now_frame.saturating_sub(u64::from(raw - 1)) < 300 {
+                    continue;
+                }
+            }
+            let matched = self
+                .kept
+                .get(slot as usize)
+                .and_then(|m| m.try_lock().ok())
+                .is_some_and(|g| {
+                    g.as_ref()
+                        .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
+                });
+            if !matched {
+                continue;
+            }
+            let _made_guard = self.made.lock(slot);
+            let still_matched = self.kept.get(slot as usize).is_some_and(|m| {
+                m.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
+            });
+            if !still_matched {
+                continue;
+            }
+            if let Some(q) = self.quick.get(slot as usize) {
+                q.store(0, Release);
+            }
+            self.made.set(slot, 0);
+            // Only replace the view with null & retire the old resource;
+            // `null_raw_at` calls `keep(slot, None)` which retires the old ref
+            // safely via `retire_resource` (waiting for in-flight GPU work).
+            let _ = self.made.get(slot).map(|_| Acquire);
+            self.null_raw_at(slot);
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of

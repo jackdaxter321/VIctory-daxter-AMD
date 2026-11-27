@@ -3660,7 +3660,15 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// next write to it an access violation nobody takes (`on_write` finds it
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
+/// Whether any 64 KiB block overlapping `[start, end)` currently has a
+/// `watch.rs` read-only write-guard armed (used by Port #11 Read-Oracle to
+/// never conflict with `watch.rs` page protections).
+pub(crate) fn any_write_guarded(start: usize, end: usize) -> bool {
+    start < end && PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::oracle::disarm_range(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3671,6 +3679,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::oracle::disarm_range(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3818,6 +3827,15 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Port #11 Read-Guard Oracle: check BEFORE `match ours` so both title
+        // threads AND our own `safecopy`/`copy_mapped` transparently promote
+        // and sync a GPU-only buffer on its first-ever CPU access!
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::oracle::handle_fault(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE

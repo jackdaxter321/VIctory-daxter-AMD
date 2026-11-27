@@ -68,6 +68,28 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
+/// Port #20 ("Port #8 Lite"): maximum size of a single >4 GiB dynamic buffer
+/// eligible for surgical in-place alias promotion (keeps giant static geometry
+/// pools in fast L1 VRAM/ReBAR!).
+const HIGH_MAX_BUF: u64 = 32 << 20;
+
+/// Cumulative bytes currently mapped in-place above 4 GiB (`VICTORY_PORT_HIGH_MB`).
+static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PORT_HIGH_MB`: MiB budget for surgical in-place promotion of
+/// contiguous non-window dynamic buffers (`64 KiB..=32 MiB`) above 4 GiB
+/// (Port #20 / "Port #8 Lite", default 512 MiB when Port #1 is on; 0 disables).
+pub(crate) fn high_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_PORT_HIGH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
@@ -102,38 +124,55 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
-/// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// Whether `[at, at + len)` may be ported: either in the title's 32-bit
+/// graphics memory (Port #1), or a bounded contiguous dynamic buffer above
+/// 4 GiB (Port #20 / "Port #8 Lite").
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
 
-/// Title memory `[start, start + len)` in place, if [`wanted`] and the
-/// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(start, len) {
-        return None;
+fn wanted_high(at: u64, len: u64, window: bool) -> bool {
+    if !on() || window || at < LOW || len < K64 || len > HIGH_MAX_BUF {
+        return false;
     }
+    let budget = high_budget();
+    budget > 0 && HIGH_BYTES.load(Ordering::Relaxed).saturating_add(len) <= budget
+}
+
+/// Title memory `[start, start + len)` in place, if [`wanted`] (or [`wanted_high`]
+/// for Port #20) and the memory is one stretch of a section: a buffer placed in
+/// the region's heap. `None` leaves the caller to do what it did before.
+pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    let is_high = if wanted(start, len) {
+        false
+    } else if wanted_high(start, len, window) {
+        true
+    } else {
+        return None;
+    };
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 32 || n.is_power_of_two() {
+            if n <= 32 || n.is_power_of_two() || is_high && n <= 64 {
                 tracing::info!(
                     start = format_args!("{start:#x}"),
                     len,
                     window,
-                    "renderer port 1: title memory in place, read and written by the card where the title has it"
+                    high = is_high,
+                    high_mib = HIGH_BYTES.load(Ordering::Relaxed) >> 20,
+                    "renderer port 1/20: title memory in place, read and written by the card where the title has it"
                 );
             }
             Some(placed)
         }
         Err((at, why)) => {
-            let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+            if !is_high {
+                let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+                }
             }
             None
         }
@@ -173,10 +212,18 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
-    // The whole stretch, kept to what may be ported: the next buffer in it
-    // finds the region made.
+    // The whole stretch for <4 GiB (Port #1), or ONLY the exact requested
+    // buffer span for >=4 GiB (Port #20) so we never pull giant 500 MiB
+    // static pools into L0 PCIe RAM.
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    if at >= LOW {
+        offset += at - first;
+        (first, bytes) = (at, end - at);
+        let budget = high_budget();
+        if HIGH_BYTES.load(Ordering::Relaxed).saturating_add(bytes) > budget {
+            return Err((3, format!("{bytes:#x} bytes exceeds high in-place budget")));
+        }
+    } else if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
     if bytes > MOST {
@@ -214,6 +261,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
+            if first >= LOW {
+                HIGH_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
             Ok(Region { start: first, end: first + bytes, heap })
@@ -256,7 +306,13 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
+    regions.retain(|r| {
+        let keep = r.end <= at || r.start >= end;
+        if !keep && r.start >= LOW {
+            HIGH_BYTES.fetch_sub(r.end - r.start, Ordering::Relaxed);
+        }
+        keep
+    });
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }

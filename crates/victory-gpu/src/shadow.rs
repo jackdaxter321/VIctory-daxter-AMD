@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -102,6 +102,14 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Port #11 Read-Oracle: number of completed shader copy-backs on this buffer.
+    gpu_write_count: AtomicU32,
+    /// Port #11 Read-Oracle: last frame in which the CPU wrote bytes copied into this buffer.
+    cpu_touched_frame: AtomicU64,
+    /// Port #11 Read-Oracle state (`ORACLE_NORMAL`, `ORACLE_GUARDED`, `ORACLE_CPU_READ`).
+    oracle_state: AtomicU8,
+    /// Port #20A Hot-Copy Profiler: bytes copied from title RAM since last 2s report.
+    copied_recent: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2816,6 +2824,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::oracle::disarm_id(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3235,6 +3244,27 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    // Port #13: Under Watch/High RAM pressure, reclaim stale descriptor-heap
+    // `kept` slots holding COM references to long-idle loose windows BEFORE
+    // acquiring `LOOSE.write()` so their `references(&s.buffer)` drops to 1
+    // on the next sweep once retired.
+    if keep != u64::MAX && crate::live::slot_reclaim().unwrap_or(true) {
+        let mut dead_ptrs = crate::host::ByCopy::default();
+        if let Ok(map) = LOOSE.try_read() {
+            use windows::core::Interface;
+            for s in map.values() {
+                if Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms.max(8_000), 300)
+                    && crate::host::references(&s.buffer) > 1
+                {
+                    dead_ptrs.insert(s.buffer.as_raw() as usize, ());
+                }
+            }
+        }
+        if !dead_ptrs.is_empty() {
+            let _ = crate::descriptor::reclaim_idle_kept(&dead_ptrs);
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3332,6 +3362,80 @@ pub(crate) fn ram_census() -> (u64, u64, u64, u64) {
     )
 }
 
+/// Port #20A Hot-Copy Profiler: snapshots and resets `copied_recent` across all
+/// live `Shadow` copies (buffers + loose windows + carded) and formats the
+/// top-20 hottest CPU→GPU copy buffers over the last 2s window, including
+/// `inplace::cover` eligibility so we can verify Port #20 in-place promotion.
+pub(crate) fn hot_copy_report() -> String {
+    use std::fmt::Write;
+    let mut seen = crate::host::ByCopy::default();
+    let mut entries: Vec<(u64, u64, u64, bool, bool, bool, u8)> = Vec::new();
+    let mut collect = |s: &Arc<Shadow>| {
+        let ptr = Arc::as_ptr(s) as usize;
+        if seen.insert(ptr, ()).is_some() {
+            return;
+        }
+        let recent = s.copied_recent.swap(0, Ordering::Relaxed);
+        if recent == 0 {
+            return;
+        }
+        entries.push((
+            recent,
+            s.start,
+            s.len,
+            s.window,
+            s.card.is_some(),
+            s.place.is_some(),
+            s.oracle_state.load(Ordering::Relaxed),
+        ));
+    };
+    if let Ok(bufs) = BUFFERS.try_read() {
+        for e in bufs.values() {
+            if let Some(s) = &e.shadow {
+                collect(s);
+            }
+        }
+    }
+    if let Ok(loose) = LOOSE.try_read() {
+        for s in loose.values() {
+            collect(s);
+        }
+    }
+    if let Ok(carded) = CARDED.try_lock() {
+        for w in carded.iter() {
+            if let Some(s) = w.upgrade() {
+                collect(&s);
+            }
+        }
+    }
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let total_bytes: u64 = entries.iter().map(|e| e.0).sum();
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "# Top-20 hot CPU->GPU copy buffers (last 2s): total={:.1} MB across {} active shadows",
+        total_bytes as f64 / (1024.0 * 1024.0),
+        entries.len(),
+    );
+    for (rank, &(recent, start, len, window, carded, in_place, oracle)) in entries.iter().take(20).enumerate() {
+        let cover = crate::inplace::cover(start as usize, len as usize);
+        let _ = writeln!(
+            out,
+            "{:2}. copy={:6.2}MB  addr={:#014x}  len={:7}KiB  win={} card={} inplace={} oracle={} cover={:?}",
+            rank + 1,
+            recent as f64 / (1024.0 * 1024.0),
+            start,
+            len >> 10,
+            u8::from(window),
+            u8::from(carded),
+            u8::from(in_place),
+            oracle,
+            cover,
+        );
+    }
+    out
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -3416,6 +3520,62 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether this shadow is a loose memory window (not a dedicated title buffer).
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
+    /// Current Port #11 Read-Oracle state.
+    pub(crate) fn oracle_state(&self) -> u8 {
+        self.oracle_state.load(Ordering::Acquire)
+    }
+
+    /// Updates Port #11 Read-Oracle state.
+    pub(crate) fn set_oracle_state(&self, state: u8) {
+        self.oracle_state.store(state, Ordering::Release);
+    }
+
+    /// Whether Port #11 Read-Oracle currently owns this buffer as GPU-only.
+    #[inline]
+    pub(crate) fn is_gpu_only(&self) -> bool {
+        self.oracle_state.load(Ordering::Acquire) == crate::oracle::ORACLE_GUARDED
+    }
+
+    /// Completed shader copy-backs on this buffer (Port #11 eligibility).
+    pub(crate) fn gpu_write_count(&self) -> u32 {
+        self.gpu_write_count.load(Ordering::Relaxed)
+    }
+
+    /// Last frame in which CPU writes were copied into this buffer.
+    pub(crate) fn cpu_touched_frame(&self) -> u64 {
+        self.cpu_touched_frame.load(Ordering::Relaxed)
+    }
+
+    /// Whether no in-flight shader writes are currently pending copy-back.
+    pub(crate) fn pending_empty(&self) -> bool {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Synchronously copies `[g_start, g_end)` from CPU-mapped `self.data` back
+    /// into title RAM (used by Port #11 VEH fault handler on first CPU read).
+    pub(crate) fn sync_data_to_title(&self, g_start: usize, g_end: usize) {
+        if self.data.is_null() || g_end <= g_start {
+            return;
+        }
+        let s_start = self.start as usize;
+        let s_end = (self.start + self.len) as usize;
+        let from = g_start.max(s_start);
+        let to = g_end.min(s_end);
+        if to <= from {
+            return;
+        }
+        // SAFETY: `self.data` is persistently mapped for `self.len` bytes, and
+        // `from..to` was just restored to `PAGE_READWRITE` by `oracle::handle_fault`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.add(from - s_start).cast_const(), from as *mut u8, to - from);
+        }
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -3485,6 +3645,10 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            gpu_write_count: AtomicU32::new(0),
+            cpu_touched_frame: AtomicU64::new(crate::frame::current()),
+            oracle_state: AtomicU8::new(crate::oracle::ORACLE_NORMAL),
+            copied_recent: AtomicU64::new(0),
         }
     }
 
@@ -3507,10 +3671,12 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
+        // Port #11: while guarded as GPU-only by the Read-Oracle, skip all
+        // snapshots, GPU hash compares, PCIe fetches, and CPU merges.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_gpu_only() {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -3527,7 +3693,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_gpu_only() {
             return;
         }
         let range = (address, address + len);
@@ -3911,6 +4077,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        self.gpu_write_count.fetch_add(1, Ordering::Relaxed);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
@@ -4290,7 +4457,9 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // Port #11: GPU-only guarded buffer has no CPU writes to upload (any
+        // CPU write would fault the VEH oracle and disarm first).
+        if self.place.is_some() || self.is_gpu_only() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4306,7 +4475,7 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
-        if !busy.is_empty() {
+        let bytes = if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
@@ -4321,16 +4490,22 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
-            return bytes;
+            bytes
+        } else {
+            self.update_free(from, to)
+        };
+        if bytes > 0 {
+            self.copied_recent.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.cpu_touched_frame.store(crate::frame::current(), Ordering::Relaxed);
         }
-        self.update_free(from, to)
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_gpu_only() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
