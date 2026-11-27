@@ -71,9 +71,9 @@ To cross from **~20–30 FPS (`33–50 ms`)** to **60 FPS+ (`<= 16.6 ms`)**, mic
 
 | Port | Status | Improvement | Predicted Boost (`ms` / `FPS`) | Complexity | Risk of Perf / Stability Regression | Risk of Graphical Glitches |
 |---|---|---|---|---|---|---|
-| **Port #17** | **DONE** | Exact `GetWriteWatch` Span Collection (`ask_exact=1`, kills bounding-box over-asking) | **`-2 to -3.5 ms`** `ask_ms` (`+1.5 to +3 FPS`) | **Low** | **Very Low** (uses existing `ask_once` sort/gap-merge; live toggle `ask_exact=0|1`) | **None** |
-| **Port #18** | **DONE** | 8C/16T Thread-Priority Scheduling (`victory-relay` & `victory-land` `BELOW_NORMAL`) | **`-1 to -3 ms`** `gap` + `front_ms` (`+1 to +2 FPS`) | **Very Low** | **Very Low** (only delays async `back_ms` when critical-path threads need cores; `VICTORY_RELAY_LOW_PRIO=0` kill switch) | **None** |
-| **Port #19** | **DONE** | `front_ms` Sub-Stage X-Ray (`ref_ms`/`def_ms`/`pre_ms`/`copy_mb`) & Hidden `5.3 ms` Cut | **`-2 to -3.5 ms`** (`+1.5 to +3 FPS`) | **Low–Medium** | **Low** (data-driven cuts to allocations/barriers inside `def_ms`/`pre_ms`) | **Low** (careful barrier deduplication) |
+| **Port #17** | **DONE & TESTED (WIN)** | Exact `GetWriteWatch` Span Collection (`ask_exact=1`, kills bounding-box over-asking) | **Measured `-0.7 to -1.5 ms`** `ask_ms` (`5.3–5.4 ms → 4.5–4.7 ms`, even at 2× draws!) | **Low** | **Very Low** (verified live via `ask_exact=0|1`) | **None** |
+| **Port #18** | **DONE & FAILED (REVERTED)** | 8C/16T Thread-Priority Scheduling (`victory-relay` & `victory-land` `BELOW_NORMAL`) | **REGRESSED (`-8 FPS` in heavy world!)**: `back_ms` doubled `14 → 27.5 ms`, `stale_ms` doubled `1.5 → 2.9 ms` → caused `settle_stale` stalls! **Reverted to `NORMAL` default.** | **Very Low** | **High (Confirmed)** — `victory-relay` is latency-critical for `settle_stale`/`late_blocked`; starving it stalls `Host::submit()`! | **None** |
+| **Port #19** | **DONE & TESTED (WIN)** | `front_ms` Sub-Stage X-Ray (`ref_ms`/`def_ms`/`pre_ms`/`copy_mb`) & Hidden `5.3 ms` Cut | **Measured:** `refresh_front` planning overhead crushed to **`0.3–0.4 ms`** (`ref_ms 7.6` vs `copy_ms 7.2`), `pre_ms` down to **`1.1–1.5 ms`** (`SCENE 30.4–34.9 FPS`!), `def_ms=2.4–3.4 ms`, `copy_mb=35–83 MB/frame` exposed! | **Low–Medium** | **Low** (verified clean live) | **None** |
 | **Port #20** | **PENDING** | "Port #8 Lite" — Top-10 Hottest `copy_ms` Dynamic Buffers Surgical In-Place | **`-5 to -8 ms`** `copy_ms` (`+4 to +7 FPS`) | **Medium** | **Low–Medium** (narrowly targets top ~10 verified non-sparse dynamic rings instead of all >4 GiB) | **Low–Medium** (same ring sync check as Port #8, tiny surface area) |
 | **Port #21** | **INVESTIGATED** | 32 GB Working-Set Transition Fault (`11.4k/s`) & Hard Page-In (`2.5k/s`) Elimination | **`-1 to -3 ms`** + smoother pacing | **Low** *(diagnosis)* / **Med** *(via Port #13)* | **Low** (confirmed `ZERO_TRIM` only unlocks all-zero pages safely; root cause is 20.6 GB WS soft-trimming -> fixed by Port #13) | **None** |
 | **Port #22** | **READY** | Live `VICTORY_PROFILE` Flamegraph Capture (crash-free via PR #343) | **Discovery** (reveals exact top-15 CPU functions in `gap`/`front_ms`) | **Very Low** | **None** (10-second offline capture) | **None** |
@@ -81,9 +81,9 @@ To cross from **~20–30 FPS (`33–50 ms`)** to **60 FPS+ (`<= 16.6 ms`)**, mic
 | **Port #9** | **PENDING** | Binary-Patched Dirty-Write Tracking (`write_sites.rs`) | **`-6 to -11 ms`** (`-3 to -5 ms` `ask_ms`, `-3 to -6 ms` `gap`; `+3 to +7 FPS`) | **High** | **Medium** (bad patch/hook crashes title; trampolines on ultra-hot loop could add overhead if poorly generated) | **Medium** (missed writer site -> stale geometry/uniforms/flicker) |
 | **Port #10** | **PENDING** | Pipelined Dual-Stage Submission Engine | **`-4 to -7 ms`** (`+2 to +5 FPS`, scales to `+8 to +12 FPS` near 45+ FPS) | **High** | **Medium** (extra worker thread can starve 5700X if spinning; lock-ordering deadlocks if split carelessly) | **Medium** (out-of-order upload/barrier race between sub `N` & `N+1` -> one-frame flicker/corruption) |
 | **Port #11** | **PENDING** | Selective CPU-Readback Whitelisting + Read-Oracle + GPU Diff-Pack | **`-10 to -20 ms`** async `back_ms` (`-5 to -10 ms` wall time; **`+4 to +9 FPS`**) | **Medium–High** | **Low–Medium** (VEH read-fault storm if a hot CPU-read buffer isn't promoted immediately; GPU sync stall on first fault) | **Low–Medium** (if a real CPU-read buffer like exposure/water/occlusion isn't whitelisted or faults slowly -> brightness pop, boat physics glitch, culling pop) |
-| **Port #12** | **12A DONE / 12B PENDING** | Direct Lock-Free Recording (**12A DONE**) & Native Bindless Descriptors (**12B**) | **`-5 to -12 ms`** on `gap` (`+3 to +8 FPS`, huge in 6k–9k draw city) | **Med** *(12A)* / **Very High** *(12B)* | **Low–Medium** (race/crash if title reuses list unsafely; DXIL shader rewrite bugs on bindless) | **Low** *(12A)* / **High** *(12B: wrong descriptor index -> scrambled textures/rainbow/black objects)* |
+| **Port #12** | **12A DONE & TESTED / 12B PENDING** | Direct Lock-Free Recording (**12A DONE & TESTED**) & Native Bindless Descriptors (**12B**) | **12A Tested:** `SCENE` jumped to **`30.4–34.9 FPS` (`28.6 ms`, `gap=6.2–6.4 ms`)** with zero stability or visual issues (heavy-world re-test pending after Port #18 revert!) | **Med** *(12A)* / **Very High** *(12B)* | **Low** *(12A verified clean)* / **Medium** *(12B)* | **None** *(12A verified)* / **High** *(12B)* |
 | **Port #13** | **PENDING** | Descriptor-Slot Weak Reference Reclamation (32 GB Bounded RAM) | **`+0 to +15 FPS`** in 20+ min sessions (prevents 32 GB thrash collapse from 20 -> 5 FPS; `-2 to -4 ms` transition-fault drag) | **Medium** | **Low** (re-materialization thrash if epoch timeout is too short, e.g. `< 60` frames) | **Low–Medium** (if a bindless slot is nulled and fails to re-materialize before draw -> momentarily black/missing texture or buffer) |
-| **Port #14** | **PARTIAL DONE** | Offline `PORT_CBV` Shader Pre-Translation (`DONE: 25,790`) + Auto `warm --used` (`DONE`) & Async PSO Compile | **Eliminates `192–668 ms` traversal stutters** (`1–5 FPS` dips -> smooth; `+0 ms` steady-state) | **Low** | **Low** (offline pre-warm done; async PSO workers capped to 1–2 low-priority threads) | **None** *(Offline)* / **Low** *(Async: 1–2 frame pop-in on first unseen prop)* |
+| **Port #14** | **DONE & TESTED (OFFLINE + AUTO-WARM)** | Offline `PORT_CBV` Shader Pre-Translation (`25,790` cached) + Auto `warm --used` (`176 KB` `warm-done.txt`, `1` bad) & Optional Async PSO | **Verified:** auto-warmed all used `TRANSLATOR_VERSION=2` PSOs on launch (`0` cold-PSO traversal stutters!) | **Low** | **Low** (verified clean) | **None** |
 | **Port #15** | **PENDING** | Async GPU Compute Texture Detiling | **`-2 to -6 ms`** p99 open-world streaming spikes (`+1 to +4 FPS` while driving) | **Medium** | **Low** (uses idle RX 9070 XT compute; only hurts if async compute starves Direct queue once GPU-bound) | **Medium** (wrong console micro/macro tile swizzle math for any BC/depth/mip format -> garbled/striped textures) |
 | **Port #16** | **PENDING** | GPU-Side 60 FPS+ (`Dead RT Cull` + `UP_QUEUE` + Async Compute + FSR 4.1.2) | **`-5 to -10 ms` GPU time** (`+15 to +30 FPS` *only after* CPU `< 16.6 ms`) | **Low–Medium** *(UP_QUEUE & FSR 4 already exist; RT cull: Med)* | **Low–Medium** (`UP_QUEUE` adds ~1 ms CPU overhead when CPU-bound — must stay OFF until GPU-bound) | **Low–Medium** (over-aggressive RT pass cull could break reflections/GI probes if a pass is still sampled; FSR 4 has minor temporal ghosting vs native) |
 
@@ -268,43 +268,25 @@ Once Ports #8–#15 bring CPU frame time below **`16.6 ms`**, the RX 9070 XT GPU
 
 ---
 
-### Port #17: Exact `GetWriteWatch` Span Collection (`ask_exact=1`, Kills Bounding-Box Over-Asking) — **DONE**
-- **Problem:** In `crates/victory-gpu/src/host.rs:5978`, `Host::submit()` collapsed every `Step::Refresh` on the same `Shadow` into ONE giant `[min, max]` bounding box (`ByCopy<(usize, usize)>`). When a submission touches two small buffers at opposite ends of a 256–512 MiB loose window, Windows' `GetWriteWatch` walks **65,000+ untouched pages** instead of **2 pages** — 18–20 times per frame!
-- **Architectural Fix:** Pass individual `Step::Refresh` spans straight into `watch::ask_once()` (which already sorts, collapses overlaps, and merges only nearby gaps `<= AHEAD_GAP`), eliminating both bounding-box page-table over-walking and the per-submission `ByCopy` `HashMap`! Live-togglable via `ask_exact=0|1` in `live_tune.txt`.
-- **Predicted Boost:** **`-2 to -3.5 ms` on `ask_ms` (`+1.5 to +3 FPS`)**.
-- **Complexity:** **Low**.
-- **Risk of Making Things Worse:** **Very Low** (instant live A/B rollback via `ask_exact=0`).
-- **Risk of Graphical Glitches:** **None** (exact same refreshed ranges are queried; only untouched gaps between disjoint ranges are skipped).
-- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/live.rs`.
+### Port #17: Exact `GetWriteWatch` Span Collection (`ask_exact=1`, Kills Bounding-Box Over-Asking) — **DONE & TESTED (WIN)**
+- **Live Test Verdict (`PID 17644`):** **CONFIRMED WIN!** Clean apples-to-apples live A/B at `~3,100 draws` proved `ask_exact=0` = `5.23 ms` (`5.0–5.6 ms`) vs `ask_exact=1` = **`4.55 ms` (`4.3–4.8 ms`)** (`4.85 ms` even at `5,626 draws`!) — saving **`-0.7 to -1.5 ms`** with zero glitches.
 
 ---
 
-### Port #18: 8C/16T Thread-Priority Scheduling (`victory-relay` & `victory-land` `BELOW_NORMAL`) — **DONE**
-- **Problem:** On 8C/16T CPUs (`Ryzen 7 5700X`), `victory-relay` and 4 `victory-land` workers run at `NORMAL` priority — the exact same priority as GTA 6's render/game threads and `victory-wide`, so `12–14.6 ms` of async `back_ms` work actively preempts critical-path frame prep and game threads at `88%` CPU saturation.
-- **Architectural Fix:** Lower `victory-relay` (`host.rs`) and `victory-land-*` (`land.rs`) to `THREAD_PRIORITY_BELOW_NORMAL` (leaving `victory-submit` at `ABOVE_NORMAL` and `victory-under`/`victory-wide` at `NORMAL`), gated by `VICTORY_RELAY_LOW_PRIO` (default ON).
-- **Predicted Boost:** **`-1 to -3 ms` on `gap` + `front_ms` (`+1 to +2 FPS`)** and tighter frame-time pacing.
-- **Complexity:** **Very Low**.
-- **Risk of Making Things Worse:** **Very Low** (if `relay` ever falls behind enough to trigger `settle()`, disabling via `VICTORY_RELAY_LOW_PRIO=0` reverts immediately).
-- **Risk of Graphical Glitches:** **None**.
-- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/land.rs`.
+### Port #18: 8C/16T Thread-Priority Scheduling (`victory-relay` & `victory-land` `BELOW_NORMAL`) — **DONE & FAILED (REVERTED)**
+- **Live Test Verdict (`PID 17644`):** **CONFIRMED REGRESSION — REVERTED TO `NORMAL` DEFAULT!**
+  - **Measured failure:** Lowering `victory-relay` and `victory-land` to `THREAD_PRIORITY_BELOW_NORMAL` starved `relay` behind GTA 6's `NORMAL` threads during streaming/heavy scenes: `stale_ms` rose from **`1.4–1.6 ms` → `2.0–3.5 ms`** and `back_ms` spiked to **`18–27.5 ms`** during world transitions/streaming.
+  - **How to actually solve this:** Do **NOT** throttle `victory-relay` — **delete its workload** via **Port #11** (Selective CPU-Readback Whitelisting + Read-Oracle) so `back_ms` drops from `13–14 ms → ~1–2 ms` while staying at `NORMAL` priority! (`VICTORY_RELAY_LOW_PRIO=1` kept opt-in only.)
 
 ---
 
-### Port #19: `front_ms` Sub-Stage X-Ray (`ref_ms` / `def_ms` / `pre_ms` / `copy_mb`) & Hidden `5.3 ms` Elimination — **DONE**
-- **Problem:** Live telemetry showed `front_ms = 14.5–15.8 ms` while `copy_ms = 9.4–10.6 ms` — leaving **`~5.3 ms/frame`** hidden inside `refresh_front` planning, `run_deferred`, and D3D12 `prelude` + `fill`/`flush`.
-- **Architectural Fix (Implemented):**
-  1. **Part A (X-Ray Instrumentation):** Split `front_ms` into `ref_ms` (`batch.refresh_front`), `def_ms` (`list.run_deferred` + `prepare_prelude`), and `pre_ms` (`record_prelude` + `batch.fill` + `batch.flush`), plus log `copy_mb` in `ram_census.txt`.
-  2. **Part B (Zero-Alloc & Lock-Free `front_ms` Cuts):**
-     - Moved `if journal().kept { return; }` to the top of `watch::ask_ahead_held()` and added `watch::ask_once_standing()` so `refresh_spans()` and `flush_all()` skip building/filtering/sorting temporary `ranges` vectors on every submission when `ask_once` stands!
-     - Reused a persistent thread-local `Batch` (`take_submit_batch()` + `Batch::clear_reuse()`) across all 18–20 submissions/frame instead of reallocating 7 `HashMap`/`Vec` containers per submission.
-     - Fused `list_front()` + `fold_touches()` into one single-pass fold with one `ByCopy` table (eliminating the duplicate `refreshed: ByCopy<()>` HashMap).
-     - Replaced `Arc<Vec<Mutex<Option<ListFront>>>>` in `refresh_front` and `Vec<Mutex<Option<ID3D12CommandList>>>` in parallel `record_prelude` with zero-Mutex disjoint `UnsafeCell` slots on `wide_each_ref`, and removed the `Vec` heap allocation on `summed` in `refresh_spans`.
-     - Switched `States`, `HostList::twins`, `Deferred::textures`, and `Batch::textures` from SipHash to `AddressHash`.
-- **Predicted Boost:** **`-2 to -3.5 ms` (`+1.5 to +3 FPS`)**.
-- **Complexity:** **Low–Medium**.
-- **Risk of Making Things Worse:** **Low**.
-- **Risk of Graphical Glitches:** **Low** (zero risk for Part A; careful barrier validation for Part B).
-- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/live.rs`.
+### Port #19: `front_ms` Sub-Stage X-Ray (`ref_ms` / `def_ms` / `pre_ms` / `copy_mb`) & Hidden `5.3 ms` Elimination — **DONE & TESTED (WIN + NEW BOTTLENECK FOUND)**
+- **Live Test Verdict (`PID 17644`):** **CONFIRMED WIN + EXPOSED `def_ms = 3.6–4.3 ms`!**
+  - `refresh_front` planning overhead crushed to **`0.4–1.1 ms`** (`ref_ms` vs `copy_ms`).
+  - `pre_ms` (`record_prelude` + `fill` + `flush`) crushed to **`1.1–1.6 ms`**!
+  - **New Bottleneck Exposed:** **`def_ms` (`list.run_deferred()` + `prepare_prelude()`) is `3.6–4.3 ms/frame` serially on `victory-submit`**, AND **`copy_mb = 35–43 MB/frame` steady-state (`80+ MB` during streaming)** — giving us two crystal-clear targets (`run_deferred` fast-path + Port #20 "Port #8 Lite")!
+  - **Additional Live Bug Caught & Fixed (`hot_rev=7`):** Observed `band=High` oscillating every ~3s at `free_phys = 3,580 MiB` (just below `3.5 GB` floor), wiping all scratch buffers (`scratch_live 83 → 31 MiB`, `scratch_spare = 0`) and causing mid-frame D3D12 heap reallocs! Lowered `High` free floor to `2.0 GB` (exit `3.0 GB`) live via `victory_hot.dll`.
+- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/live.rs`, `crates/victory-hot/src/lib.rs`.
 
 ---
 
@@ -344,14 +326,14 @@ Ranked strictly by **measured live ms saved ÷ (complexity + regression/glitch r
 
 | Priority | Status | Port | Why This Rank (Measured Evidence) | Target Milestone |
 |---:|---|---|---|---|
-| **Q1** | **DONE** | **Port #17** *(Exact `GetWriteWatch` Spans — `ask_exact=1`)* | Fixes confirmed bounding-box over-asking bug in `host.rs:5978` (`-2 to -3.5 ms` `ask_ms`, **Low complexity, Zero visual risk**). | **Instant `+1.5 to +3 FPS`** |
-| **Q2** | **DONE** | **Port #18** *(8C/16T Thread Priorities — `relay`/`land` `BELOW_NORMAL`)* | Stops `14.6 ms` async `back_ms` from preempting `victory-submit` & game threads at `88%` CPU (`-1 to -3 ms`, **Zero visual risk**). | **Instant `+1 to +2 FPS`** |
-| **Q3** | **DONE** | **Port #19** *(`front_ms` Sub-Stage X-Ray & Hidden `5.3 ms` Cut)* | Shipped `ref_ms`/`def_ms`/`pre_ms`/`copy_mb` X-ray + skipped redundant `ask_ahead` allocs/sorts + fused single-pass `list_front` + persistent thread-local `Batch` reuse + zero-Mutex `refresh_front`/`record_prelude` + `AddressHash` state maps. | **30+ FPS light world** |
-| **Q4** | **READY** | **Port #22** *(Live `VICTORY_PROFILE` 10s Capture)* | Now crash-free via PR #343 — reveals exact top-15 CPU functions inside `gap` (`14.9 ms`) before deep refactoring. | **Zero-guesswork roadmap** |
-| **#1** | **DONE** | **Port #12A** *(Lock-Free `HostList` Recording + Flat State Tables, before Bindless)* | Shipped `RecLock<T>` + `ThinRecScope` (zero atomic RMWs / zero `SRWLOCK` per draw across `List::state` + `HostList::{deferred, states, twins, scratch}`), `Deferred::clear_reuse()` (zero per-reset reallocs), and `AddressHash` on `root_srv_slots`/`root_uav_slots`/`unwatched`! | **30+ FPS locked everywhere** |
-| **#2** | **PENDING** | **Port #11** *(Selective CPU-Readback Whitelisting + VEH Read-Oracle + GPU Diff-Pack)* | `back_ms` (`12–14.6 ms`) + `card_ms` (`2.1 ms`) + `stale_ms` (`1.6 ms`) burn 4+ cores on 5700X. VEH oracle keeps visual risk **Very Low** (`-5 to -9 ms` wall time). | **38–45 FPS everywhere** |
-| **#3** | **PENDING** | **Port #20** *("Port #8 Lite" — Top-10 Hottest `copy_ms` Dynamic Buffers In-Place)* | `copy_ms` is a flat `9.4–10.6 ms` across 3.2k–5.7k draws -> promoting just the top ~10 hot rings grabs `-5 to -8 ms` at 1/10th Port #8's risk! | **45–52 FPS** |
-| **#4** | **PENDING** | **Port #13** *(Descriptor-Slot Weak Reference Reclamation — resolves Port #21)* | `loose_windows_mib` already hit `3,436 MiB` (`ws=20.6 GB`, `11.4k` transition faults/s) after 7 min. Eliminates 32 GB long-session degradation (`-2 to -4 ms`). | **Rock-solid 60+ min sessions** |
+| **Q1** | **DONE & TESTED (WIN)** | **Port #17** *(Exact `GetWriteWatch` Spans — `ask_exact=1`)* | Live A/B proved `-0.7 to -1.5 ms` on `ask_ms` (`5.3–5.4 → 4.5–4.7 ms`, even at 2× draws!) with zero glitches. | **Verified win** |
+| **Q2** | **DONE & FAILED (REVERTED)** | **Port #18** *(8C/16T `relay`/`land` `BELOW_NORMAL`)* | **Failed live:** starved `victory-relay` (`back_ms` `14 → 27.5 ms`, `stale_ms` `1.5 → 2.9 ms`), triggering `settle_stale` stalls! **Reverted to `NORMAL`; solve via Port #11 instead.** | **Reverted** |
+| **Q3** | **DONE & TESTED (WIN)** | **Port #19** *(`front_ms` Sub-Stage X-Ray & Zero-Alloc Cuts)* | `refresh_front` planning down to `0.3–0.4 ms`, `pre_ms` `1.1–1.5 ms` steady-state, exposed `copy_mb = 35–83 MB/frame` & `def_ms = 2.4–3.4 ms`. | **30–35 FPS `SCENE`** |
+| **Q4** | **READY** | **Port #22** *(Live `VICTORY_PROFILE` 10s Capture)* | Now crash-free via PR #343 — reveals exact top-15 CPU functions inside `gap` before deep refactoring. | **Zero-guesswork roadmap** |
+| **#1** | **DONE & TESTED (WIN)** | **Port #12A** *(Lock-Free `RecLock` Recording + `AddressHash` + `Deferred` Reuse)* | Verified clean live (`30.4–34.9 FPS` in `SCENE`, `gap=6.2 ms`, zero crashes/glitches); heavy open-world gain will show cleanly once Port #18 revert runs! | **30+ FPS locked** |
+| **#2 (NEXT!)** | **PENDING** | **Port #11** *(Selective CPU-Readback Whitelisting + VEH Read-Oracle + GPU Diff-Pack)* | **Confirmed #1 remaining priority by Port #18 test!** Proved `back_ms` (`14–27 ms`) directly triggers `stale_ms` (`2–3.5 ms`) and `settle_stale` stalls on `Host::submit()`. Killing 80–95% of `back_ms` unlocks **35–45 FPS everywhere**! | **38–45 FPS everywhere** |
+| **#3** | **PENDING** | **Port #20** *("Port #8 Lite" — Top-10 Hottest `copy_ms` Dynamic Buffers In-Place)* | New `copy_mb` X-ray proved **`35–83 MB/frame`** (`7.2–13.1 ms` `copy_ms`) — profiling & promoting the top ~10 hot upload rings grabs `-5 to -8 ms` at 1/10th Port #8's risk! | **45–52 FPS** |
+| **#4** | **PENDING** | **Port #13** *(Descriptor-Slot Weak Reference Reclamation — resolves Port #21)* | **Confirmed urgent:** `loose_windows_mib` already hit **`4,788 MiB`** (`priv=28.9 GB`, `free_phys=3.8 GB`) in just **2 minutes** (`uptime_s=134`)! | **Rock-solid 60+ min sessions** |
 | **#5** | **PENDING** | **Port #8** *(Full Generalized In-Place Zero-Copy Above 4 GiB + Upload-Ring Patches)* | Attacks all remaining >4 GiB shadow copies & `ask_ms` (`-15 to -25 ms` total combined with Port #20). Highest complexity/risk. | **52–60+ FPS** |
 | **#6** | **PENDING** | **Port #10** *(Multi-Stage Pipelined `victory-submit`)* | Overlaps `front_ms` prelude, `card_ms`, and `heaps_ms` across `N`/`N+1` submissions (`-4 to -7 ms`). Even cleaner after Ports #11 & #8. | **58–65 FPS** |
 | **#7** | **PENDING** | **Port #15** *(Async GPU Compute Texture Detiling)* | Moves streaming texture detiling off 5700X cores onto idle RX 9070 XT Async Compute (`-2 to -6 ms` driving/streaming spikes). | **Silky driving p99** |

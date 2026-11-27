@@ -3894,12 +3894,15 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
-    if std::env::var_os("VICTORY_RELAY_LOW_PRIO").is_none_or(|v| v != "0") {
+    // Port #18 test result: BELOW_NORMAL starved `victory-relay` behind game
+    // threads (`back_ms` doubled 14 -> 27.5 ms, `stale_ms` doubled 1.5 -> 2.9 ms,
+    // causing `settle_stale` stalls in heavy open world). Keep NORMAL by default;
+    // opt-in only via `VICTORY_RELAY_LOW_PRIO=1`.
+    if std::env::var_os("VICTORY_RELAY_LOW_PRIO").is_some_and(|v| v == "1") {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
-        // SAFETY: lowering priority of our own async copy-back coordinator so
-        // `back_ms` never preempts `victory-submit` or GTA 6 render threads.
+        // SAFETY: lowering priority of our own worker thread when opted in.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
     let Some(host) = host() else {

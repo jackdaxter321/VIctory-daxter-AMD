@@ -8,7 +8,7 @@
 pub const HOT_MAGIC: u32 = 0x5648_4F54; // "VHOT"
 pub const HOT_ABI_VERSION: u32 = 1;
 /// Increment on each live algorithm experiment to verify swap in `ram_census.txt`.
-pub const HOT_REVISION: u32 = 6;
+pub const HOT_REVISION: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,16 +114,16 @@ extern "C" fn ram_band_policy(
     const WATCH: u8 = 1;
     const HIGH: u8 = 2;
 
-    // Goldilocks 32 GB thresholds:
+    // Goldilocks 32 GB thresholds (hot_rev=7):
     // - Calm (< 20 GB WS & >= 5.5 GB free): zero eviction overhead.
-    // - Watch (20..24 GB WS or 3.5..5.5 GB free): smooth LRU window_budget_mb cap
-    //   (no panic keep=0 eviction, so front_ms stays low!).
-    // - High (>= 24 GB WS or < 3.5 GB free): aggressive keep=0 eviction BEFORE
-    //   Windows starts paging out GTA 6 (which caused 1.5 FPS).
+    // - Watch (20..24 GB WS or 2.0..5.5 GB free): smooth LRU window_budget_mb cap
+    //   without wiping scratch buffers!
+    // - High (>= 24 GB WS or < 2.0 GB free): emergency keep=0 reclaim only when
+    //   genuinely close to Windows paging (fixes 3.5 GB oscillation wiping scratch!).
     let high = private * 10 >= commit_limit * 8
         || working * 100 >= total_physical * 75
-        || free_physical < 3 * GIB + (GIB / 2)
-        || commit_headroom < 3 * GIB;
+        || free_physical < 2 * GIB
+        || commit_headroom < 2 * GIB;
     let watch = private * 10 >= commit_limit * 7
         || working * 100 >= total_physical * 62
         || free_physical < 5 * GIB + (GIB / 2)
@@ -137,8 +137,8 @@ extern "C" fn ram_band_policy(
     };
     let safe_high = private * 10 <= commit_limit * 7
         && working * 100 <= total_physical * 70
-        && free_physical >= 4 * GIB + (GIB / 2)
-        && commit_headroom >= 5 * GIB;
+        && free_physical >= 3 * GIB
+        && commit_headroom >= 4 * GIB;
     let safe_watch = private * 10 <= commit_limit * 6
         && working * 100 <= total_physical * 58
         && free_physical >= 6 * GIB
