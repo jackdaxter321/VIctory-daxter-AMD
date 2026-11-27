@@ -37,6 +37,9 @@ $settings = @{
     VICTORY_GUARD_HOT = '50'; VICTORY_GUARD_REST = '10000'
     # Unlock 60 FPS cap (game clock stays 1.00x)
     VICTORY_FRAME_INTERVAL_MS = '16.667'
+    # Enhanced trigger-to-body rumble feel for PS4/DS4Windows controllers (0.0-2.0, screen-blended)
+    VICTORY_TRIGGER_RUMBLE = '1.4'
+    VICTORY_TRIGGER_RUMBLE_MIX = 'screen'
     # Balanced thread pools for 8C/16T CPUs (avoids starving game threads)
     VICTORY_THIN_THREADS = '6'; VICTORY_WIDE_THREADS = '6'; VICTORY_LAND_THREADS = '4'; VICTORY_UNDER_THREADS = '4'; VICTORY_VIEW_THREADS = '4'
     # Record created pipelines on a background thread during loading so `victory warm --used` eliminates traversal stutters
