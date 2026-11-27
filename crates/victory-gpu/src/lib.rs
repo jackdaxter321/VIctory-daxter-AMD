@@ -117,7 +117,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::{emergency_reclaim, on_failure};
+pub use host::{emergency_reclaim, handle_window_message, on_failure};
 #[cfg(windows)]
 pub use hot::is_page_zero;
 #[cfg(windows)]

@@ -10053,6 +10053,7 @@ struct ExclusiveReq {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reply: std::sync::mpsc::Sender<windows::core::Result<()>>,
 }
 
@@ -10154,6 +10155,7 @@ impl Drop for Presenter {
 impl Presenter {
     fn run_exclusive_on_window_thread(&self, enter: bool, after_borderless: bool) -> windows::core::Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let req = Box::new(ExclusiveReq {
             swap_chain: self.swap_chain.clone(),
             enter,
@@ -10161,19 +10163,21 @@ impl Presenter {
             width: self.width,
             height: self.height,
             format: self.format,
+            cancelled: cancelled.clone(),
             reply: tx,
         });
         let raw = Box::into_raw(req);
-        // SAFETY: `window_proc` takes ownership of `raw` via `Box::from_raw` on `WM_APP_EXCLUSIVE`.
+        // SAFETY: `handle_window_message` takes ownership of `raw` via `Box::from_raw` on `WM_APP_EXCLUSIVE`.
         let posted = unsafe { PostMessageW(Some(self.hwnd), WM_APP_EXCLUSIVE, WPARAM(0), LPARAM(raw as isize)) };
         if let Err(e) = posted {
             // SAFETY: `PostMessageW` failed, so we still own `raw`.
             unsafe { drop(Box::from_raw(raw)) };
             return Err(e);
         }
-        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(res) => res,
             Err(_) => {
+                cancelled.store(true, Ordering::Release);
                 tracing::warn!("timed out waiting for exclusive fullscreen transition on window thread");
                 Err(windows::core::Error::empty())
             }
@@ -11614,8 +11618,15 @@ fn apply_window_style(hwnd: HWND, borderless: bool) {
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 let r = info.rcMonitor;
                 let borderless_style = (style
-                    & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0) as i32)
-                    | WS_POPUP.0 as i32;
+                    & !(WS_CAPTION.0
+                        | WS_THICKFRAME.0
+                        | WS_MINIMIZEBOX.0
+                        | WS_MAXIMIZEBOX.0
+                        | WS_SYSMENU.0
+                        | WS_BORDER.0
+                        | WS_DLGFRAME.0
+                        | WS_MAXIMIZE.0) as i32)
+                    | (WS_POPUP.0 | WS_VISIBLE.0) as i32;
                 let borderless_ex = ex_style
                     & !(WS_EX_DLGMODALFRAME.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0 | WS_EX_WINDOWEDGE.0) as i32;
                 SetWindowLongW(hwnd, GWL_STYLE, borderless_style);
@@ -11628,6 +11639,17 @@ fn apply_window_style(hwnd: HWND, borderless: bool) {
                     r.right - r.left,
                     r.bottom - r.top,
                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
+                let mut applied = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut applied);
+                tracing::info!(
+                    monitor_left = r.left,
+                    monitor_top = r.top,
+                    monitor_w = r.right - r.left,
+                    monitor_h = r.bottom - r.top,
+                    applied_w = applied.right - applied.left,
+                    applied_h = applied.bottom - applied.top,
+                    "applied borderless fullscreen window geometry"
                 );
             }
         } else {
@@ -11652,22 +11674,27 @@ fn apply_window_style(hwnd: HWND, borderless: bool) {
     }
 }
 
-extern "system" fn window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+/// Handles VIctory display-mode messages (`WM_APP_DISPLAY_MODE` / `WM_APP_EXCLUSIVE`)
+/// on the HWND-owning UI thread. Called from both `victory-hle`'s title-window hook
+/// (used by GTA 6) and our fallback `victory-window` `window_proc`.
+pub fn handle_window_message(hwnd_raw: isize, message: u32, wparam: usize, lparam: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
     if message == WM_APP_DISPLAY_MODE {
-        apply_window_style(hwnd, wparam.0 != 0);
-        return LRESULT(0);
+        apply_window_style(hwnd, wparam != 0);
+        return true;
     }
-    if message == WM_APP_EXCLUSIVE && lparam.0 != 0 {
+    if message == WM_APP_EXCLUSIVE && lparam != 0 {
         // SAFETY: `lparam` was allocated with `Box::into_raw` by `run_exclusive_on_window_thread`,
-        // and we are now executing on the `victory-window` thread that owns `hwnd`.
-        let req = unsafe { Box::from_raw(lparam.0 as *mut ExclusiveReq) };
+        // and we are now executing on the thread that owns `hwnd`.
+        let req = unsafe { Box::from_raw(lparam as *mut ExclusiveReq) };
+        if req.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
         let res = unsafe {
             if req.enter {
+                // Convert to borderless popup first so window chrome never interferes with
+                // DXGI exclusive fullscreen takeover (and fallback is already fullscreen).
+                apply_window_style(hwnd, true);
                 let output = req.swap_chain.GetContainingOutput().ok();
                 let r = req.swap_chain.SetFullscreenState(true, output.as_ref());
                 if r.is_ok() {
@@ -11708,6 +11735,18 @@ extern "system" fn window_proc(
             }
         };
         let _ = req.reply.send(res);
+        return true;
+    }
+    false
+}
+
+extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if handle_window_message(hwnd.0 as isize, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
