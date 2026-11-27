@@ -8,7 +8,8 @@
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
 # -Build        target\release (default, LTO, fastest) or target\diag (diagnostics)
 #               Light DRED is requested by default for diag and requires --features diagnostics.
-# -More         other settings: -More @{VICTORY_PANEL='1'}
+# -NoWarm       skip automatic `victory warm --used` PSO pre-warming before launch
+# -More         other settings: -More @{VICTORY_PANEL='1'; VICTORY_KBM_GTA='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -17,6 +18,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('release', 'diag')][string]$Build = 'release',
+    [switch]$NoWarm,
     [hashtable]$More = @{}
 )
 $console = 'series-x'
@@ -37,6 +39,8 @@ $settings = @{
     VICTORY_FRAME_INTERVAL_MS = '16.667'
     # Balanced thread pools for 8C/16T CPUs (avoids starving game threads)
     VICTORY_THIN_THREADS = '6'; VICTORY_WIDE_THREADS = '6'; VICTORY_LAND_THREADS = '4'; VICTORY_UNDER_THREADS = '4'; VICTORY_VIEW_THREADS = '4'
+    # Record created pipelines on a background thread during loading so `victory warm --used` eliminates traversal stutters
+    VICTORY_PIPELINE_BOOK = '1'
     VICTORY_LOG = 'warn'
 }
 if ($Build -eq 'diag') {
@@ -50,6 +54,7 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_REFRESH_FRONT = '1'
     $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_ASK_SPREAD = '1'
+    $settings.VICTORY_RELAY_KEEP_SNAPS = '1'
     # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7) — massive CPU prep reduction!
     $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'
@@ -94,4 +99,14 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --console $console --execute } finally { Pop-Location }
+try {
+    if (-not $Safe -and -not $NoWarm) {
+        $cacheDir = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
+        $bookFile = Join-Path $cacheDir 'pipelines\known-pipelines.bin'
+        if (Test-Path $bookFile) {
+            Write-Host "Checking PSO cache (victory warm --used)..."
+            & $victory warm --used
+        }
+    }
+    & $victory run $Exe --console $console --execute
+} finally { Pop-Location }
