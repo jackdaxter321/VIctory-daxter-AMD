@@ -10033,8 +10033,8 @@ impl DisplayMode {
     fn label(self) -> &'static str {
         match self {
             DisplayMode::Windowed => "Windowed",
-            DisplayMode::Borderless => "Borderless Fullscreen",
-            DisplayMode::Exclusive => "Exclusive Fullscreen",
+            DisplayMode::Borderless => "True Borderless Fullscreen",
+            DisplayMode::Exclusive => "True Exclusive Fullscreen",
         }
     }
 }
@@ -10170,8 +10170,24 @@ impl Presenter {
                     let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
                 }
                 (_, DisplayMode::Exclusive) => {
-                    if let Err(e) = self.swap_chain.SetFullscreenState(true, None) {
-                        tracing::warn!(error = %e, "could not enter exclusive fullscreen (falling back to borderless)");
+                    // True hardware Exclusive Fullscreen (FSE): match closest native
+                    // monitor mode for our swap-chain dimensions at highest refresh rate,
+                    // switch target mode via `ResizeTarget`, then engage `SetFullscreenState`.
+                    let output = self.swap_chain.GetContainingOutput().ok();
+                    if let Some(ref out) = output {
+                        let req = DXGI_MODE_DESC {
+                            Width: self.width,
+                            Height: self.height,
+                            Format: self.format,
+                            ..Default::default()
+                        };
+                        let mut matched = DXGI_MODE_DESC::default();
+                        if out.FindClosestMatchingMode(&req, &mut matched, None).is_ok() {
+                            let _ = self.swap_chain.ResizeTarget(&matched);
+                        }
+                    }
+                    if let Err(e) = self.swap_chain.SetFullscreenState(true, output.as_ref()) {
+                        tracing::warn!(error = %e, "could not enter true exclusive fullscreen (falling back to borderless)");
                         let _ = PostMessageW(Some(self.hwnd), WM_APP_DISPLAY_MODE, WPARAM(1), LPARAM(0));
                         self.display_mode = DisplayMode::Borderless;
                         return;
