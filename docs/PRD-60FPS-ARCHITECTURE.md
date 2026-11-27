@@ -399,7 +399,7 @@ Ranked strictly by **measured live ms saved ÷ (complexity + regression/glitch r
 | **Q4** | **DONE & TESTED (GOLDMINE)** | **Port #22** *(Live On-Demand `VICTORY_PROFILE` in `--release`)* | **Completed & symbolized!** Proved `victory-list-0..5` (`37.5 CPU-s` = 3.75 cores!) is the #1 bottleneck in the entire emulator, NOT VEH faults! | **Zero-guesswork roadmap** |
 | **#1** | **DONE & TESTED (HUGE WIN)** | **Port #24F + 24G** *(`victory-list` Phase 2 `265940a` + `f642f4c`: `RwLock` `hosted`, TLS `VIEW_CACHE`/`SHAPE_CACHE`/`SPAN_CACHE`/`LOOSE_SPAN`, 1-mul `RecordHash`, dense `HeapRanges`, `HostList::upload` pool, lock-free `kept_raw`)* | **Verified live (`PID 424`):** **`31.2–31.4 FPS`** (`31.9 ms`, `gap = 10.5–10.7 ms` down from `14.5 ms`), `view_at` `5.3%→2.9%`, `State::tables` `16.0%→13.7%`, `victory-aside` `33%→5.2%–10.4%`. | **Verified big win (`31.4 FPS`)** |
 | **#2** | **DONE & TESTED (WIN)** | **Port #14B** *(Post-Load Non-Blocking PSO Compile Cap `33be725`)* | **Verified live (`PID 10088` / `PID 424`):** zero multi-second driving freezes after initial world settle window while keeping frame-0 lighting bake 100% lossless. | **Zero traversal freezes** |
-| **#3** | **DONE & TESTED (WORKING!)** | **Port #13B + 13C** *(Fixed Descriptor-Slot Reclamation `6dd45d6` + `f642f4c`: Free Dynamic Slots + Unmapped/Stale Tabled Title Slots + `BufferSweep` Unlink + Quiet Heap Sweep)* | **Verified live (`PID 424`):** `reclaimed_slots` jumped **`0 → 37,530`** in < 3 min, `free_phys` rose `+1.5 GB` (`2.5 → 4.0 GB`)! | **Verified reclamation win** |
+| **#3** | **DONE — TIER 2B REGRESSION CAUGHT (UNBUILT FIX STAGED)** | **Port #13B + 13C** *(Descriptor-Slot Reclamation `6dd45d6` + `f642f4c`: Free Dynamic Slots + Unmapped/Stale Tabled Title Slots + `BufferSweep` Unlink + Quiet Heap Sweep)* | **Initial (`PID 424`):** `reclaimed_slots` `0 → 37,530`, `free_phys +1.5 GB`. **Long-soak regression (`PID 9560`, 38 min):** Tier 2b live-nulled still-mapped title slots (`reclaimed_slots = 1,052,135`), causing live bindless slot zeroing & 4 MiB loose-window thrash (`6.5 FPS`, `copy_mb = 78.2 MB/f`). Flipping `slot_reclaim=0` live immediately recovered `6.5 → 21.0 FPS`. Fix restricting Tier 2 to `unmapped == true` only is staged (unbuilt) in `descriptor/host.rs` (see Section 7.1). | **Needs rebuild & soak re-test** |
 | **#4** | **DONE & TESTED (WIN)** | **Port #15** *(Async GPU Compute Texture Detiling `cc596cd` + Zero-Alloc CPU Detiler)* | **Verified live (`PID 10088` / `PID 424`):** `tex_ms` down to `0.7–0.9 ms`, `victory-wide` active `7.3–7.6%`, 100% lossless textures (`41/41` `victory-formats` unit tests pass). | **Verified win** |
 | **#5** | **DONE & TESTED (READY)** | **Port #16** *(GPU-Side Readiness `655a61a`: Adaptive Auto-Gated `VICTORY_UP_QUEUE=auto` + `VICTORY_CARD_BUFFERS_MIN_KB=256`)* | **Verified live (`PID 10088` / `PID 424`):** zero CPU penalty while `gpu_wait_ms = 0.0 ms`, auto-engages copy-queue offload once GPU-bound (`1440p`/`4K FSR 4`/`60+ FPS`). | **GPU-ready** |
 | *(Done)* | **DONE & TESTED (BIG WIN)** | **Port #24 (24A–24E)** *(`victory-list` Direct Dynamic Writes + Batched Retire + `ListViews` + `VB_CACHE` + Lock-Free `found`)* | **Verified live (`PID 8284`):** Eliminated `HostHeap::keep` (`7.7%→0%`), `make_twinned` (`9.2%→<3.5%`), `D3D12Core` (`23.4%→<3.5%`); `SCENE` `38.2 FPS`, `WORLD` `28.6–30.3 FPS` (`+4–6 FPS`). | **Verified big win** |
@@ -541,3 +541,123 @@ All original Phase 1 ports (**#8B, #9, #10, #11, #12A, #13B/C, #14A/B, #15, #16,
    - **Port #28** *(Parallel `GetWriteWatch`)* → **Port #27** *(`victory-list` Phase 3: `win32u` + `FreshTable` view cache)* → **Port #30** *(Async Opus audio + `+0x4fb0c03` audit)*.
 2. **Heavy Architectural Push (High / Very High Difficulty → `45–60+ FPS`):**
    - **Port #26** *(2-Stage Pipelined `victory-submit`)* → **Port #29** *(Top-9 `Scattered` buffer contiguity)* → **Port #16** auto-engages `VICTORY_UP_QUEUE` once GPU-bound!
+
+---
+
+## 7. Live Soak & Gameplay Issues Backlog (`PID 9560`, 58-Minute Open-World Session — Pending Investigation / Not Yet Fixed)
+
+Captured from an extended **58-minute live open-world session (`PID 9560`, commit `e332c9b`, 1080p Min, Grassrivers swamp boating + combat shootouts, fullscreen + FPS overlay active)**.
+
+### 7.0 Measured `PID 9560` Long-Session & Shootout Telemetry (`ram_census.txt`)
+
+| Timestamp / Event | `uptime_s` | `fps` (`frame_ms`) | `draws` | `cpu_prep_ms` | `ref_ms` / `copy_ms` (`copy_mb`) | `ask_ms` / `stale_ms` / `back_ms` | `gpu_wait_ms` | `vram_used / budget` (`shared`) | `priv_mib` / `free_phys` (`loose_win`) | `reclaimed_slots` (`slot_reclaim`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Swamp boating (Tier 2b thrashing) | `1932s` (32m) | **`12.7`** (`78.8 ms`) | `5,857` | `40.6 ms` | `15.0` / `10.2 ms` (`52.9 MB`) | `6.1` / `2.4` / `18.4 ms` | `22.7 ms` | `13,997 / 14,236` (`8,100`) | `36,363` / `302` (`4,400`) | `1,038,538` (`=1`) |
+| Heavy swamp (peak Tier 2b thrash) | `2311s` (38m) | **`6.5`** (`154.2 ms`) | `4,507` | `89.1 ms` | `41.0` / `20.9 ms` (`78.2 MB`) | `15.7` / `12.9` / `25.8 ms` | `17.8 ms` | `14,040 / 14,236` (`7,597`) | `38,577` / `538` (`3,736`) | `1,052,135` (`=1`) |
+| 5s after live `slot_reclaim=0` | `2347s` (39m) | **`21.0`** (`47.7 ms`) | `5,406` | `32.2 ms` | `12.4` / `8.9 ms` (`31.0 MB`) | `6.1` / `3.4` / `12.4 ms` | `1.5 ms` | `14,036 / 14,236` (`8,058`) | `39,319` / `704` (`4,320`) | `1,052,927` (`=0`) |
+| Combat shootout / 58m soak | `3516s` (58m) | **`10.9`** (`91.7 ms`) | `5,280` | **`67.0 ms`** | **`30.8`** / **`17.3 ms`** (**`65.8 MB`**) | **`10.6`** / **`8.3`** / **`21.5 ms`** | `0.0 ms` | **`14,278 / 14,191`** (`8,886`) | **`46,020`** / `1,062` (`4,892`) | `1,052,927` (`=0`) |
+
+---
+
+### 7.1 Issue #1: Tree & Foliage Flickering, White Checkerboard Bushes, & Floating Sky Leaf Quads (Status: Partial Root Cause Found / Full Investigation Pending)
+
+- **User-Observed Symptoms (with Grassrivers swamp screenshot):**
+  1. **Trees and foliage flicker continuously** in outdoor / dense vegetation zones.
+  2. **Bright white/light-gray 4×4 screen-door checkerboard grid** conforming to the exact silhouette of mid-ground bushes/trees (visible even in front of dark structures such as wooden huts, proving bright/white pixels are being drawn rather than background bleed-through).
+  3. **Scattered tiny rectangular leaf/tree quads floating in the sky** above the treeline on the left side.
+  4. **Other minor graphical glitches** persisting even after disabling `slot_reclaim=0` live (user left the swamp area shortly after toggle, so exact delta on bushes needs a controlled A/B in the same spot).
+
+- **Verified Findings & Root-Cause Candidates:**
+  1. **Confirmed Bug #1A — Port #13B/13C `reclaim_idle_kept` Tier 2b (`crates/victory-gpu/src/descriptor/host.rs`):**
+     - *What happened:* Tier 2b live-nulled (`null_raw_at(slot)`) **still-mapped** title descriptor slots whenever `tabled_raw != 0 && age >= 300` frames while `s.used` was >8s old. Because Port #13C (`buffer_copy_quiet()` in `draw.rs`) stopped bindless heap sweeps from refreshing `s.used`, bindless-read buffers that had once been tabled were live-nulled on the shader-visible GPU heap (`reclaimed_slots` hit **`1,052,135`**!) and evicted/re-copied continuously.
+     - *Status:* Live workaround `slot_reclaim=0` applied in `%LOCALAPPDATA%\victory\live_tune.txt` (immediately jumped FPS `6.5 → 21.0 FPS`). Code fix restricting Tier 2 strictly to `unmapped == true` is staged (unbuilt, uncommitted) in `crates/victory-gpu/src/descriptor/host.rs`.
+  2. **Suspect #1B — Upstream Belobug Known Distant-Tree & Wind-Volume Imposter Issue (`README.md:78`, commit `cf62e1a`, `71652a2`):**
+     - Upstream `README.md:78` explicitly documents: *"Trees, signs and far objects flicker in the distance in some places."*
+     - Commit `cf62e1a` documented `VS_Octa*Wind*` / `MS_VS_OctaSLODWind*` throwing octahedral tree imposter quads across the sky when wind volume data is missing/corrupt — matching the floating leaf rectangles in the user's screenshot.
+     - *Verification already run:* Extracted all **195** tree/foliage/wind/octa shader containers from `known-shaders.bin` (including all 10 `CS_*WindField*`, 8 `VS_Octa*Wind*`, 4 `MS_VS_OctaSLOD*`, and all `PS_PropFoliage*` / `PS_Octa*`) and ran `victory translate` — **195/195 translated cleanly with 0 translation errors** (`warm-bad.txt` only has 1 unnamed compute shader `f16876929fa64f9f`).
+     - *Open question:* Why are wind-volume / octahedral tree imposters still misbehaving if all 195 shaders translate? Likely causes to inspect: (a) wind-field 3D texture/volume resource state, barrier, or aliasing (`CS_CopyLatestWindFieldForRendering` → `VS_Octa*Wind*`), (b) `neutral()` 1×1 gray stand-in texture appearing on dithered LOD cross-fade bushes under 100.6% VRAM saturation (`14,278 / 14,191 MiB`) or `VICTORY_SHOW_AFTER=1` flips, or (c) screen-door dither (`PS_PropFoliageDeferredLodTo_GBuffer` / `PS_Octa_*`) interacting with `VICTORY_AMBIENT=0.8` or missing LOD companion pass.
+  3. **Suspect #1C — Port #15 (`VICTORY_PORT_GPU_DETILE=1`) & Port #24F/24G Caches (`VIEW_CACHE`, `SHAPE_CACHE`, `SPAN_CACHE`, `LOOSE_SPAN`) A/B Audit:**
+     - Must run a clean same-location A/B in Grassrivers comparing:
+       1. `play.ps1 -Safe` (vanilla Belobug baseline) vs normal build — proves immediately whether the white checkerboard bushes & floating quads are upstream Belobug or introduced by one of our ports.
+       2. If introduced by our ports, bisect via individual kill switches: `VICTORY_PORT_GPU_DETILE=0`, `VICTORY_PORT_SLOT_RECLAIM=0`, `VICTORY_PORT_VIEW_CACHE=0`, `VICTORY_PORT_SPAN_CACHE=0`, `VICTORY_PIPELINE_WORLD_WAIT_MS=500`, `VICTORY_INDIRECT_REST=1`.
+       3. Inspect `VICTORY_INDIRECT_REST` (flipped to `0` in `indirect.rs` vs upstream `1` — check `docs/findings.md:93` outdoor flicker notes) and `hoist_mode() == 7`.
+
+- **Investigation & Fix Plan (When Scheduled):**
+  1. Reproduce in Grassrivers swamp (or save near the huts/river) with `-Safe` vs normal to separate upstream Belobug bugs from local port regressions.
+  2. If local port regression: bisect with kill switches above and fix root cause (e.g., mip-tail / array subresource handling in `gpu_detile.rs`, cache invalidation in `descriptor.rs`/`shadow.rs`, or `reclaim_idle_kept` Tier 2b rebuild).
+  3. If upstream `VS_Octa*Wind*` / dithered foliage LOD bug: capture a `VICTORY_CAPTURE` frame + `walls_trace` + shader/descriptor dump on one flickering bush/tree draw to see whether the bush is sampling `neutral()`, reading bad wind-volume UV/3D-texture data, or losing its companion LOD draw to indirect clamping / `VRAM > 100%` eviction.
+- **Estimated Difficulty:** **Medium** (1–3 hours if a local port bisect; **High** if deep upstream RAGE wind-volume / foliage shader or TAA-dither fix).
+- **Files:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/texture/gpu_detile.rs`, `crates/victory-gpu/src/texture/ahead.rs`, `crates/victory-gpu/src/indirect.rs`, `crates/victory-gpu/src/ambient.rs`, `crates/victory-gpu/src/pipeline.rs`.
+
+---
+
+### 7.2 Issue #2: Severe Slowdowns During Shootouts & Long-Session Memory/VRAM Degradation (`31 FPS → 10.9 FPS`) (Status: Pending)
+
+- **User-Observed Symptom:** The game slows down heavily during combat shootouts (and degrades over extended 30–60 minute open-world sessions).
+- **Measured Evidence (`PID 9560` at `3516s` during shootout vs `PID 424` at `350s` calm world):**
+  - `fps`: **`31.4 FPS` → `10.9 FPS`** (`31.9 ms → 91.7 ms`, **2.9× slower!**) while `gpu_wait_ms = 0.0 ms` (100% CPU-bound!).
+  - **`cpu_prep_ms`**: **`21.2 ms → 67.0 ms` (`+45.8 ms`!)**
+    - **`ref_ms` (shadow refresh)**: `7.0 ms → 30.8 ms` (**`+23.8 ms`**)
+    - **`copy_ms` / `copy_mb`**: `6.5 ms (20 MB/f) → 17.3 ms (65.8 MB/f)` (**`3.3×` more dynamic bytes copied per frame** — gunfights spawn massive burst VFX, bullet/shell/decal/particle/ragdoll/skinning/AI constant & vertex buffers!)
+    - **`ask_ms` (`GetWriteWatch`)**: `4.8 ms → 10.6 ms` (**`2.2×` slower** — far more watched/guarded loose windows to query!)
+    - **`stale_ms` (`settle_stale` waiting for `victory-relay`)**: `1.2 ms → 8.3 ms` (**`7×` worse!**) because `back_ms` jumped `11 → 21.5 ms`!
+    - **`def_ms`**: `3.0 ms → 6.6 ms`, **`card_ms`**: `1.5 ms → 4.9 ms`, **`heaps_ms`**: `1.3 ms → 3.3 ms`.
+  - **Long-Session Memory / VRAM Bloat (`58 min`):**
+    - `vram_used_mib = 14,278 / 14,191 MiB` (**100.6% over local VRAM budget!**) + `shared_gpu_used_mib = 8,886 MiB` (nearly **9 GB** spilled to system RAM!).
+    - `priv_mib = 46,020 MiB` (`46 GB` private commit!) and `loose_windows_mib = 4,892 MiB` (`4.9 GB` of loose windows — well over our `2,048 MiB` target because `slot_reclaim=0` left dead unmapped title slots pinning loose windows, and even before that, `4.4 GB` of windows accumulated!).
+    - `free_phys_mib` dropped to `302–1,062 MiB` (`band = High`), causing Windows memory pressure and extra `GetWriteWatch` / page-fault overhead across `4,892 MiB` of shadows.
+
+- **Root Causes (Combined):**
+  1. **Burst Dynamic Buffer Explosion in Combat (`copy_mb = 65.8 MB/frame`, `ref_ms = 30.8 ms`):** Shootouts touch dozens of transient VFX/particle/ragdoll/decal/skinning buffers that currently map as `Scattered` loose windows rather than zero-copy in-place, tripling `copy_mb` and quadrupling `ref_ms`.
+  2. **Relay/Land Backlog Stalling Submit (`back_ms = 21.5 ms` → `stale_ms = 8.3 ms`):** Under combat load (more UAV shader writes for particles/decals/physics + higher CPU contention on 8C/16T), `victory-relay` falls behind, forcing `victory-submit` to block `8.3 ms/frame` inside `stale_under_flights`.
+  3. **Unbounded Loose-Window & Shared-VRAM Growth Over 30–60 Min (`loose_windows = 4.9 GB`, `vram = 100.6%`, `shared_gpu = 8.9 GB`, `priv = 46 GB`):**
+     - Without safe Tier 1 + Tier 2a (`unmapped == true` ONLY) slot reclamation, dead unmapped loose windows stay pinned forever (`4.9 GB`), inflating `ask_ms` (`4.8 → 10.6 ms`) and pushing `priv_mib` to `46 GB`.
+     - `gpu_textures_mib` stays ~`4.2 GB`, yet total process VRAM + shared GPU reaches `14.3 GB local + 8.9 GB shared = 23.2 GB` (command allocators, render targets, driver caches, and pinned buffers — needs a `VICTORY_MEMORY_MAP=1` breakdown!).
+  4. **Un-warmed Combat/VFX Pipelines:** First-time muzzle flash, blood, bullet-impact, glass-shatter, and explosion PSOs trigger background compilation spikes on the 5700X's 8 cores (competing directly with `victory-list`, `victory-submit`, `victory-relay`, and audio!).
+
+- **Proposed Fix Plan (When Scheduled):**
+  1. **Rebuild & enable safe Port #13D** (Tier 1 free dynamic slots + Tier 2a `unmapped == true` ONLY, zero mapped-slot nulling) + run a `VICTORY_MEMORY_MAP=1` audit at 30–60 min to find what owns the `8.9 GB` shared GPU / `46 GB` private commit (likely command-list allocators / un-evicted RTs / dead buffers).
+  2. **Capture `hot_copies.txt` + `VICTORY_PROFILE` specifically during a shootout** to identify which new combat buffers drive `copy_mb` from `20 → 65.8 MB/frame` and why `back_ms` hits `21.5 ms` (candidates for Port #11 oracle promotion, Port #28 parallel `GetWriteWatch`, Port #29 contiguous slab zero-copy, and Port #26 pipelined submit).
+  3. **Run `victory warm --used` after a shootout session** so all combat/VFX/explosion PSOs are pre-compiled in the driver cache.
+  4. **Cap background PSO worker thread count (`1–2` threads at `BELOW_NORMAL` after world settle)** so new combat PSO compilations never starve `victory-submit`, `victory-relay`, or audio on 8C/16T CPUs.
+- **Estimated Difficulty:** **Medium–High** (quick partial relief from safe Port #13D + `warm --used` + PSO worker throttling; full shootout 30+ FPS lock ties directly into Phase 2 Ports #28, #27, #26, and #29).
+- **Files:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/pipeline/make.rs`, `crates/victory-gpu/src/host.rs`.
+
+---
+
+### 7.3 Issue #3: Stuttery / Crackling Audio (Status: Pending)
+
+- **User-Observed Symptom:** Audio is noticeably stuttery/choppy during gameplay (especially worsened when CPU load rises in dense areas, swamps, or shootouts).
+- **Root Causes Found in Codebase (`crates/victory-hle/src/modules/audio.rs`, `scripts/play.ps1`, `PID 424` profile):**
+  1. **`VICTORY_TITLE_PRIORITIES = '0'` Starves GTA 6's Time-Critical Audio Mixer Thread (`scripts/play.ps1:29`):**
+     - `play.ps1` currently sets `VICTORY_TITLE_PRIORITIES = '0'`, which ignores GTA 6's `SetThreadPriority(THREAD_PRIORITY_TIME_CRITICAL / HIGHEST)` calls on **every** title thread — including its real-time audio mixer / WASAPI submission thread!
+     - On an 8C/16T CPU (Ryzen 7 5700X), when `victory-list-0..5` (6 threads) + `victory-wide-0..5` (6 threads) + `victory-land-0..3` (4 threads) + `victory-submit` + `victory-relay` + PSO compile workers burst to 100% CPU, GTA 6's audio mixer thread gets preempted at `NORMAL` priority → **WASAPI ring underruns / audio stutters!**
+  2. **Single `NORMAL`-Priority `victory XMA decoder` Thread with 2 ms `park_timeout` (`crates/victory-hle/src/modules/audio.rs:700-716`):**
+     - All active hardware XMA2 voices (gunshots, ambience, dialogue, vehicle engines, SFX) are decoded sequentially on **one single thread** (`"victory XMA decoder"`) running at default `NORMAL` priority, sleeping with `park_timeout(Duration::from_millis(2))` (note: Windows default timer resolution can turn a 2 ms sleep into 2–15.6 ms under load if `timeBeginPeriod(1)` isn't active!).
+     - Comment at line 709 explicitly notes: *"A 256-byte output block lasts 2.7 ms at 48 kHz mono."* Any >2.7 ms scheduler delay or burst of simultaneous combat voices (e.g., 20–40 gunfire/explosion XMA voices in a shootout) immediately underruns the voice output rings!
+  3. **Synchronous Software Opus Decoding on Title Audio Thread (`PID 424` Profile: `9.2%` of `(title-thread)` CPU in `opus_pure`):**
+     - Software `opus_pure::decoder::OpusDecoder::decode_native` runs inline on GTA 6's audio thread; during heavy frame-time spikes or shootouts (where many speech/music/ambient Opus streams decode concurrently), it eats ~10% of title CPU and delays audio buffer submission.
+  4. **Memory / Pagefile Pressure Spikes (`free_phys = 302–1,062 MiB`, `priv_mib = 46 GB`):**
+     - When `band=High` and `free_phys` dips below 500 MiB, page-in stalls and kernel working-set trims hit audio buffers alongside GPU buffers, amplifying crackles/dropouts.
+
+- **Proposed Fix Plan (When Scheduled — Mostly Low–Medium Difficulty, Zero Visual Risk):**
+  1. **Selective Audio Thread Priority Preservation:** Instead of blanket `VICTORY_TITLE_PRIORITIES=0` demoting *all* title threads, allow `THREAD_PRIORITY_TIME_CRITICAL` / `THREAD_PRIORITY_HIGHEST` on real-time audio threads (or bump `"victory XMA decoder"` + WASAPI/audio-client threads to `THREAD_PRIORITY_ABOVE_NORMAL` / `MMCSS "Pro Audio"` via `AvSetMmThreadCharacteristicsW`) while keeping heavy game worker threads capped at `NORMAL`.
+  2. **Boost & Parallelize `victory XMA decoder` (`crates/victory-hle/src/modules/audio.rs:700-716`):**
+     - Set `"victory XMA decoder"` priority to `THREAD_PRIORITY_HIGHEST` (or `ABOVE_NORMAL`), ensure `timeBeginPeriod(1)` / high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) so `2 ms` wakeups never slip to `15.6 ms`, and optionally parallelize voice decoding across 2 threads when `active_voices > 8` (especially during shootouts).
+     - Audit `VICTORY_XMA_REFILL=1` (`audio.rs:521-576`) for any voice ring stalls or missed wakeups (`wake_decoder()`).
+  3. **Port #30 — Async Opus Decode Pool:** Offload `opus_pure` packet decoding off the title's mixer thread onto a dedicated high-priority audio worker pool so Opus bursts never block WASAPI buffer fills.
+  4. **WASAPI Output Buffer Headroom Audit:** Check if GTA 6 requests a tight 10 ms / 20 ms WASAPI shared-mode buffer; increasing the host WASAPI period/buffer slightly (e.g., 30–40 ms) absorbs CPU micro-spikes cleanly with imperceptible latency.
+- **Estimated Difficulty:** **Low–Medium** (1–2 hours for priority + high-res timer + XMA wakeup fix; +1–2 hours for multi-threaded XMA / async Opus).
+- **Risk of Graphical Glitches:** **None** (100% isolated to `victory-hle` audio & thread scheduling).
+- **Files:** `crates/victory-hle/src/modules/audio.rs`, `crates/victory-hle/src/modules/threads.rs` (priority handling), `scripts/play.ps1`.
+
+---
+
+### 7.4 Summary Priority & Difficulty Table (New Backlog Items)
+
+| Item | Issue | Impact | Difficulty | Visual Risk | Recommended Order |
+|---|---|---|---|---|---|
+| **7.3** | **Stuttery / Crackling Audio** (`XMA` single thread + `2 ms` timer + `TITLE_PRIORITIES=0` + sync Opus) | High QoL win (clean audio even in shootouts) | **Low–Medium** | **None** | **1st** (quickest, zero visual risk) |
+| **7.1A** | **Port #13D Safe Slot Reclamation Rebuild** (`unmapped == true` only — already staged in `descriptor/host.rs`) | Fixes `6.5 FPS` thrash & live bindless slot nulling | **Trivial** (already written, just build) | **None** (fixes a regression) | **1st (bundle with build)** |
+| **7.1B/C** | **Tree Flickering & White Checkerboard Bushes** (Grassrivers `-Safe` bisect + `VS_Octa*Wind*` / `gpu_detile` / `VRAM` audit) | Restores 100% clean outdoor foliage | **Medium–High** | **Fixes glitches** | **2nd** |
+| **7.2** | **Shootout Slowdowns & 58m RAM/VRAM Bloat** (`copy_mb = 65.8 MB`, `back_ms = 21.5 ms`, `vram = 100.6%`, `priv = 46 GB`) | Restores smooth combat & long-session stability | **Medium–High** | **Low** | **3rd** (pairs with Phase 2 Ports #28/#27/#26) |
