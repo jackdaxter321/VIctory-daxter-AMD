@@ -404,8 +404,14 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            // Low (0x1) + High (0x2), plus LeftTrigger (0x4) + RightTrigger (0x8)
+            // whenever trigger-rumble folding is enabled so titles send trigger haptics
+            // (which XInput/DS4Windows pads feel via `fold_triggers`).
+            rumble_motors: if index <= FALLBACK {
+                if trigger_rumble() > 0.0 { 0xF } else { 0x3 }
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -1135,7 +1141,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // felt instead through the body motors on the same side ([`fold_triggers`]).
 
 /// How strongly trigger rumble is felt through the body motors:
-/// `VICTORY_TRIGGER_RUMBLE`, 0 to 1 (default 1; 0 drops it as before).
+/// `VICTORY_TRIGGER_RUMBLE`, 0 to 2 (default 1.0; 0 drops it and hides trigger motors).
 fn trigger_rumble() -> f32 {
     static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *STRENGTH.get_or_init(|| {
@@ -1143,16 +1149,36 @@ fn trigger_rumble() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|s| s.is_finite())
-            .map_or(1.0, |s| s.clamp(0.0, 1.0))
+            .map_or(1.0, |s| s.clamp(0.0, 2.0))
+    })
+}
+
+/// How trigger rumble combines with body rumble (`VICTORY_TRIGGER_RUMBLE_MIX`):
+/// `screen` (default: smooth `body + trig * (1 - body)` so trigger pulses are still
+/// felt on top of engine/road rumble on PS4/DS4Windows pads) or `max`.
+fn trigger_rumble_screen_blend() -> bool {
+    static SCREEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCREEN.get_or_init(|| {
+        !std::env::var("VICTORY_TRIGGER_RUMBLE_MIX")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("max"))
     })
 }
 
 /// The title's four motor levels (left body, right body, left trigger, right
-/// trigger) as the two body motors a pad without trigger motors has: each
-/// trigger joins the body motor on its side (left: the heavy one), the
-/// stronger of the two wins, so effects that use both are not doubled.
+/// trigger) as the two body motors a pad without trigger motors has (e.g. PS4
+/// DualShock 4 via DS4Windows / XInput): each trigger joins the body motor on
+/// its side (left: heavy low-frequency, right: crisp high-frequency).
 fn fold_triggers([low, high, left, right]: [f32; 4], strength: f32) -> (f32, f32) {
-    (low.max(left * strength), high.max(right * strength))
+    let low = low.clamp(0.0, 1.0);
+    let high = high.clamp(0.0, 1.0);
+    let tl = (left.max(0.0) * strength).clamp(0.0, 1.0);
+    let tr = (right.max(0.0) * strength).clamp(0.0, 1.0);
+    if trigger_rumble_screen_blend() {
+        (low + tl * (1.0 - low), high + tr * (1.0 - high))
+    } else {
+        (low.max(tl), high.max(tr))
+    }
 }
 
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
@@ -2135,12 +2161,18 @@ mod tests {
 
     #[test]
     fn trigger_rumble_folds_into_the_body_motor_on_its_side() {
-        // Each side: the stronger of body and trigger, so nothing is doubled.
-        assert_eq!(fold_triggers([0.2, 0.0, 0.6, 0.3], 1.0), (0.6, 0.3));
-        assert_eq!(fold_triggers([0.8, 0.5, 0.6, 0.3], 1.0), (0.8, 0.5));
-        // Scaled, and off at 0 (the triggers dropped, as before).
+        // Screen blend keeps trigger pulses perceptible on top of active body rumble
+        // without clipping past 1.0 (PS4 DualShock 4 via DS4Windows / XInput).
+        let (l, h) = fold_triggers([0.2, 0.0, 0.6, 0.3], 1.0);
+        assert!((l - 0.68).abs() < 1e-5 && (h - 0.3).abs() < 1e-5);
+        let (l, h) = fold_triggers([0.8, 0.5, 0.6, 0.3], 1.0);
+        assert!((l - 0.92).abs() < 1e-5 && (h - 0.65).abs() < 1e-5);
+        // Scaled, and off at 0 (the triggers dropped).
         assert_eq!(fold_triggers([0.0, 0.0, 1.0, 0.5], 0.5), (0.5, 0.25));
         assert_eq!(fold_triggers([0.1, 0.2, 1.0, 1.0], 0.0), (0.1, 0.2));
+        // DeviceInfo advertises all 4 motors (0xF) when trigger rumble is enabled.
+        let dev = Device::new(0);
+        assert_eq!(dev.info.rumble_motors, 0xF);
     }
 
     #[test]
