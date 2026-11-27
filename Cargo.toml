@@ -81,3 +81,9 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Ultra-fast 1-2s rebuild profile for the stateless hot-reloadable DLL (`crates/victory-hot`).
+[profile.hot]
+inherits = "release"
+lto = false
+codegen-units = 4

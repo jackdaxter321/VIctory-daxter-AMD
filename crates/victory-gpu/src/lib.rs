@@ -48,6 +48,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod hot;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
@@ -61,6 +63,8 @@ pub mod port_descriptors;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod live;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -111,7 +115,11 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{emergency_reclaim, on_failure};
+#[cfg(windows)]
+pub use hot::is_page_zero;
+#[cfg(windows)]
+pub use live::{note_zero_trimmed, take_zero_trim_request};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

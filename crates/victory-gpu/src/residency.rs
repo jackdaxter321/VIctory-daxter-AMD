@@ -181,12 +181,24 @@ pub(crate) fn critical_commit() -> bool {
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
-    if critical {
+    let base = if let Some(vt) = crate::hot::vtable() {
+        (vt.prefetch_policy)(
+            bytes,
+            u8::from(pressure),
+            u8::from(critical),
+            u8::from(limited),
+            staging,
+        )
+    } else if critical {
         bytes.min(16 << 20)
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
         bytes
+    };
+    match crate::live::prefetch_cap_bytes() {
+        Some(cap) => base.min(cap),
+        None => base,
     }
 }
 

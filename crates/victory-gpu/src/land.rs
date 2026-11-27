@@ -65,6 +65,9 @@ fn beside_on() -> bool {
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
 pub(crate) fn skip_on() -> bool {
+    if let Some(live) = crate::live::land_skip() {
+        return live;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
@@ -195,11 +198,18 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
-/// Threads kept for landing, and the work they are at.
+/// Threads kept for landing, under-writes, and descriptor records/views.
+/// Uses lock-free atomic job claiming + micro-spin (`land_spin_us`) to
+/// eliminate per-job mutex contention and condvar wakeup latency.
 struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
+    /// Lock-free job cursor for the current batch (claimed via `fetch_add`).
+    next: std::sync::atomic::AtomicUsize,
+    /// Batch count & generation counter (incremented on each `each()`).
+    count: std::sync::atomic::AtomicUsize,
+    generation: AtomicU64,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
@@ -208,8 +218,8 @@ struct Pool {
 struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
-    next: usize,
-    count: usize,
+    /// Epoch of `work`.
+    epoch: u64,
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
@@ -222,6 +232,18 @@ struct Work(*const (dyn Fn(usize) + Sync));
 // `Pool::each` keeps it alive until no helper is inside a call.
 unsafe impl Send for Work {}
 
+fn land_spin_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    crate::live::land_spin_us().unwrap_or_else(|| {
+        *US.get_or_init(|| {
+            std::env::var("VICTORY_LAND_SPIN")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(20)
+        })
+    })
+}
+
 impl Pool {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -229,9 +251,12 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, epoch: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
             turn: Mutex::new(()),
             threads,
         }));
@@ -250,21 +275,47 @@ impl Pool {
     }
 
     fn help(&self) {
-        let mut state = self.state();
+        let mut seen_gen = 0u64;
         loop {
-            let Some((work, i)) = take(&mut state) else {
-                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
-                continue;
+            // Short micro-spin before kernel sleep on Condvar.
+            let spin = land_spin_us();
+            if spin > 0 && self.generation.load(Ordering::Acquire) == seen_gen {
+                let began = std::time::Instant::now();
+                while self.generation.load(Ordering::Acquire) == seen_gen
+                    && (began.elapsed().as_micros() as u64) < spin
+                {
+                    for _ in 0..16 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            let (work, count) = {
+                let mut state = self.state();
+                while state.work.is_none() || state.epoch == seen_gen {
+                    state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                seen_gen = state.epoch;
+                state.running += 1;
+                (state.work.unwrap(), self.count.load(Ordering::Acquire))
             };
-            state.running += 1;
-            drop(state);
-            let working = crate::timeline::span("a landing's job");
-            // SAFETY: counted in `running`, so `each` has not returned.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-            working.end();
-            state = self.state();
+            // Lock-free job stealing loop: zero mutex acquisitions per job!
+            let mut panicked = false;
+            loop {
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                let working = crate::timeline::span("a landing's job");
+                // SAFETY: counted in `running`, so `each` has not returned.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+                working.end();
+                if ran.is_err() {
+                    panicked = true;
+                }
+            }
+            let mut state = self.state();
             state.running -= 1;
-            state.panicked |= ran.is_err();
+            state.panicked |= panicked;
             if state.running == 0 {
                 self.idle.notify_all();
             }
@@ -283,17 +334,26 @@ impl Pool {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
-        let mut state = self.state();
-        (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
-        drop(state);
+        self.next.store(0, Ordering::Relaxed);
+        self.count.store(count, Ordering::Release);
+        {
+            let mut state = self.state();
+            let epoch = state.epoch + 1;
+            (state.work, state.epoch, state.panicked) = (Some(work), epoch, false);
+            self.generation.store(epoch, Ordering::Release);
+        }
         if count > self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
+        // Calling thread claims jobs lock-free too!
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
                 f(i);
             }
         }));
@@ -310,16 +370,6 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
-}
-
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
-    let work = state.work?;
-    if state.next >= state.count {
-        return None;
-    }
-    state.next += 1;
-    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.

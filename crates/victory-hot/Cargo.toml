@@ -1,0 +1,16 @@
+[package]
+name = "victory-hot"
+description = "Stateless hot-reloadable policy & SIMD kernel DLL for live in-game optimization without restarting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true

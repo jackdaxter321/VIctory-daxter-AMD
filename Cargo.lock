@@ -706,6 +706,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-hot"
+version = "0.1.0"
+
+[[package]]
 name = "victory-loader"
 version = "0.1.0"
 dependencies = [

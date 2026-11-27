@@ -1302,10 +1302,12 @@ fn video_memory_percent() -> u64 {
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let set = *SET.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+    let set = crate::live::texture_max().or_else(|| {
+        *SET.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_MAX")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
     });
     if set == Some(0) {
         return 0;
@@ -1775,9 +1777,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    let limit = crate::live::texture_budget_bytes().or_else(|| {
+        *LIMIT.get_or_init(|| {
+            let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+            mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        })
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
@@ -1861,6 +1865,9 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
 fn room_percent() -> u64 {
+    if let Some(live) = crate::live::texture_room_percent() {
+        return live;
+    }
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")

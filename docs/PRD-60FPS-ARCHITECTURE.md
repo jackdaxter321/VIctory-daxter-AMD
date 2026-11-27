@@ -1,0 +1,284 @@
+# PRD: Deep Architectural Changes for 60 FPS+ (100% Lossless Series X Visuals)
+
+- **Project:** VIctory-Belobug-AMD (`game_scarlett_master.exe` Xbox Series X compatibility layer)
+- **Target Hardware Baseline:** AMD Ryzen 7 5700X (8C / 16T), 32 GB DDR4 RAM, AMD Radeon RX 9070 XT (16 GB VRAM, ReBAR enabled)
+- **Visual Constraint:** **100% lossless Series X visual fidelity** (zero resolution/LOD/texture-quality regressions, fixed character heads via `SLOT_TABLE_STRIDES` + `VICTORY_SWEEP_PER_HEAP=1`, zero black-texture eviction)
+- **Performance Goal:**
+  - **Milestone 1 (30 FPS Locked):** `<= 33.3 ms` p95 frame time across cutscenes, driving, and heavy 6,000–9,000 draw open-world districts
+  - **Milestone 2 (60 FPS+ Target):** `<= 16.6 ms` p95 frame time (`cpu_prep_ms <= 12.0 ms`, `gpu_ms <= 14.0 ms`, `gap <= 3.0 ms`) with `VICTORY_FRAME_INTERVAL_MS=16.667` (game clock locked at `1.00x`)
+
+---
+
+## 1. Measured Live Baseline & Frame-Time X-Ray
+
+Across 30+ minutes of live telemetry (`%LOCALAPPDATA%\victory\ram_census.txt`), the RX 9070 XT is **not** the primary bottleneck at 1080p (`gpu_wait_ms = 0.0 ms` in steady state, `12.0 / 14.4 GB` VRAM with `4.7–5.0 GB` sharp world textures resident). Almost 100% of frame time is **CPU overhead from emulating unified console memory over split PC CPU/GPU memory**.
+
+### 1.1 Measured Progression So Far (Series X 1080p, 100% Lossless)
+
+| Scene Type | Baseline (No Ports) | With Ports #1,#2,#5,#6,#7 + Hot Rev 6 | Current Gap to 30 FPS (`33.3 ms`) | Current Gap to 60 FPS (`16.6 ms`) |
+|---|---:|---:|---:|---:|
+| **Cutscene (`~2,600 draws`)** | `60.6 ms` (`16.5 FPS`) | **`42.2 ms` (`23.7 FPS`)** | `-8.9 ms` | `-25.6 ms` |
+| **Open World (`~3,600 draws`)** | `65.7 ms` (`15.2 FPS`) | **`48.5 ms` (`20.6 FPS`)** | `-15.2 ms` | `-31.9 ms` |
+| **Heavy City (`~6,300 draws`)** | `64.5 ms` (`15.5 FPS`) | **`53.3 ms` (`18.8 FPS`)** | `-20.0 ms` | `-36.7 ms` |
+| **Extreme City (`~9,000 draws`)** | `97.8 ms` (`10.2 FPS`) | **`63.5 ms` (`15.8 FPS`)** | `-30.2 ms` | `-46.9 ms` |
+
+### 1.2 Per-Stage `cpu_prep_ms` X-Ray (Pre-Final-Build Reference, `37.5–60.3 ms` Total)
+
+| Stage in `Host::submit()` | Cutscene (`2.6k draws`) | Heavy World (`6.3k draws`) | Primary Root Cause |
+|---|---:|---:|---|
+| `front_ms` (refresh + deferred + prelude) | `16.3 ms` | `22.0–30.3 ms` | `copy_ms` (`11–18 ms` copying dirty title buffers) + serial D3D12 prelude/deferred overhead (`5–12 ms`) |
+| `snap_ms` (`take_snapshots`) | `7.5 ms` | `7.1–8.9 ms` | Re-copying CPU-side shader-written buffers before every submission |
+| `ask_ms` (`watch::ask_once`) | `5.7 ms` | `6.8–7.8 ms` | Kernel `GetWriteWatch` page-table walks + global journal lock contention |
+| `heaps_ms` (`SyncedHeaps` + `make_waiting`) | `2.7–3.8 ms` | `1.2–7.4 ms` | Waiting for `victory-heap-sync` + descriptor mirroring |
+| `card_ms` (`card_before` + `send::take`) | `2.6 ms` | `2.4–3.8 ms` | Staging dirty CPU→VRAM card buffer uploads + hash dispatches |
+| `stale_ms` (`stale_under_flights`) | `1.5 ms` | `2.5–4.2 ms` | Merging CPU writes into buffers under in-flight shader writes |
+| **Async `back_ms` (`relay_worker`)** | `18.3 ms` | `20.0–31.8 ms` | CPU compare (`find_pieces`) + `land_back` merging shader writes to title RAM (competes for 8C/16T cores!) |
+| **Unaccounted `gap` (`frame_ms - prep`)** | `4.7 ms` | `6.5–12.6 ms` | Game threads recording 36k–67k list calls, write-guard faults, streaming/transition faults |
+
+### 1.3 Already Implemented in Current Build (Foundation)
+1. **Renderer Ports #1, #2, #5, #6, #7 enabled:** In-place 174 MB 32-bit constants heap (`VICTORY_PORT_CONSTANTS=1`), byte-checked descriptor store hooks (`VICTORY_PORT_DESCRIPTORS=1`), raw 16-byte in-place CBVs (`VICTORY_PORT_CBV=1`), shared `GUARDS` `RwLock` + per-block atomic claims (`VICTORY_PORT_GUARD=1`), early heap sync + 64-shard journal (`VICTORY_PORT_JOURNAL=1`).
+2. **Fused Single-Pass Parallel `watch::ask_once()` + In-Place Skip:** Eliminated `ask_rest`, O(N²) `alone_ranges` scan, 3 of 4 `journal_mut()` locks per submission, and redundant `GetWriteWatch` on Port #1 in-place shadows.
+3. **Zero-Boxing Lock-Free `wide_each_ref` Pool:** Replaced `Box<dyn FnOnce>` per-thread allocations and queue mutex pops with scoped atomic work-stealing `EachBatch` across `refresh_front`, `refresh_spans`, `fill`, `flush_all`, `take_snapshots`, `take_all`, `copy_all`, `find_pieces`, and `prelude`.
+4. **Relay-Compatible Parallel Incremental Snapshots (`relay_keep_snaps=1`) + `VICTORY_CARD_BUFFERS_MIN_MB=1`:** Keeps `self.before` attached across submissions with 64 KiB piece dirty tracking + offloads `1–4 MiB` shader-written buffers to idle VRAM.
+5. **Parallel D3D12 `HostList::prelude()` Recording + Zero-HashMap Barrier Planning + `WIDE_PLAN_STEPS=512`.**
+6. **AVX2 Kernels (`safecopy.rs`, `victory_hot.dll`, `find_pieces`, `vmovntdqa` WC streaming reads) + Lock-Free `land::Pool` + Zero-Page Working-Set Trimmer + Safe 2 GB ReBAR/Window VRAM Caps.**
+
+---
+
+## 2. Why `<= 16.6 ms` (60 FPS+) Requires Deeper Architectural Porting
+
+To cross from **~20–30 FPS (`33–50 ms`)** to **60 FPS+ (`<= 16.6 ms`)**, micro-optimizing memory copies is mathematically insufficient:
+- Even at 40 GB/s DDR4 bandwidth, watching, copying, snapshotting, comparing, and landing **hundreds of MB/frame** across 17–20 serial submissions on one `victory-submit` thread hits a hard floor around **`~22–28 ms`**.
+- **Core Architectural Principle:** Stop emulating unified memory via copy-watch-diff-merge; **port the remaining memory heaps, dirty tracking, submission pipeline, and command recording so the GPU reads/writes title memory directly and work runs fully pipelined.**
+
+### Target 60 FPS Budget (`<= 16.6 ms` Frame)
+- `cpu_prep_ms` (critical path on `victory-submit`): **`<= 10.0 ms`**
+  - `front_ms` (`copy_ms` + deferred + prelude): `<= 4.5 ms`
+  - `ask_ms`: `<= 1.0 ms`
+  - `snap_ms`: `<= 0.3 ms`
+  - `card_ms`: `<= 1.2 ms`
+  - `stale_ms`: `<= 0.5 ms`
+  - `heaps_ms`: `<= 0.5 ms`
+  - D3D12 `ExecuteCommandLists` + lock overhead: `<= 2.0 ms`
+- `back_ms` (async `relay_worker` CPU load): **`<= 4.0 ms`** (minimal core contention with game threads)
+- `gap` (game threads + `VICTORY_THIN` translation + present): **`<= 3.0 ms`**
+- GPU execution (`RX 9070 XT` at 1080p/1440p): **`<= 14.0 ms`** (overlapped with CPU)
+
+---
+
+## 3. Detailed Architectural Engineering Specifications (Ports #8–#16)
+
+### 3.0 Quick Risk-vs-Reward Matrix (All 9 Improvements)
+
+| Port | Improvement | Predicted Boost (`ms` / `FPS`) | Complexity | Risk of Perf / Stability Regression | Risk of Graphical Glitches |
+|---|---|---|---|---|---|
+| **Port #8** | In-Place Zero-Copy Memory Above 4 GiB + Upload-Ring Patches | **`-15 to -25 ms`** (`+8 to +18 FPS` from 22 FPS; `+20 to +30 FPS` compounded) | **Very High** | **High** (DXGI Device Removed if tile-mapped/unmapped while GPU-in-flight; L0 PCIe read slowdown if static geo placed in L0) | **Medium** (stale reads/tearing if CPU/GPU sync hazard missed) |
+| **Port #9** | Binary-Patched Dirty-Write Tracking (`write_sites.rs`) | **`-6 to -11 ms`** (`-3 to -5 ms` `ask_ms`, `-3 to -6 ms` `gap`; `+3 to +7 FPS`) | **High** | **Medium** (bad patch/hook crashes title; trampolines on ultra-hot loop could add overhead if poorly generated) | **Medium** (missed writer site -> stale geometry/uniforms/flicker) |
+| **Port #10** | Pipelined Dual-Stage Submission Engine | **`-4 to -7 ms`** (`+2 to +5 FPS`, scales to `+8 to +12 FPS` near 45+ FPS) | **High** | **Medium** (extra worker thread can starve 5700X if spinning; lock-ordering deadlocks if split carelessly) | **Medium** (out-of-order upload/barrier race between sub `N` & `N+1` -> one-frame flicker/corruption) |
+| **Port #11** | Selective CPU-Readback Whitelisting + Read-Oracle + GPU Diff-Pack | **`-10 to -20 ms`** async `back_ms` (`-5 to -10 ms` wall time; **`+4 to +9 FPS`**) | **Medium–High** | **Low–Medium** (VEH read-fault storm if a hot CPU-read buffer isn't promoted immediately; GPU sync stall on first fault) | **Low–Medium** (if a real CPU-read buffer like exposure/water/occlusion isn't whitelisted or faults slowly -> brightness pop, boat physics glitch, culling pop) |
+| **Port #12** | Direct Lock-Free Recording & Native Bindless Descriptors | **`-5 to -12 ms`** on `gap` (`+3 to +8 FPS`, huge in 6k–9k draw city) | **High** *(Lock-free: Med; Bindless: Very High)* | **Low–Medium** (race/crash if title reuses list unsafely; DXIL shader rewrite bugs on bindless) | **Low** *(Lock-free)* / **High** *(Bindless: wrong descriptor index -> scrambled textures/rainbow/black objects)* |
+| **Port #13** | Descriptor-Slot Weak Reference Reclamation (32 GB Bounded RAM) | **`+0 to +15 FPS`** in 20+ min sessions (prevents 32 GB thrash collapse from 20 -> 5 FPS; `-2 to -4 ms` transition-fault drag) | **Medium** | **Low** (re-materialization thrash if epoch timeout is too short, e.g. `< 60` frames) | **Low–Medium** (if a bindless slot is nulled and fails to re-materialize before draw -> momentarily black/missing texture or buffer) |
+| **Port #14** | Offline `PORT_CBV` Shader Pre-Translation & Async PSO Compile | **Eliminates `192–668 ms` traversal stutters** (`1–5 FPS` dips -> smooth; `+0 ms` steady-state) | **Low** | **Low** (offline pre-warm takes ~5–15 min disk/CPU once; async PSO workers could briefly raise CPU usage if uncapped) | **Low** (async PSO skips only brand-new unseen object for 1–2 frames until PSO compiles; offline pre-warm has **Zero** glitch risk) |
+| **Port #15** | Async GPU Compute Texture Detiling | **`-2 to -6 ms`** p99 open-world streaming spikes (`+1 to +4 FPS` while driving) | **Medium** | **Low** (uses idle RX 9070 XT compute; only hurts if async compute starves Direct queue once GPU-bound) | **Medium** (wrong console micro/macro tile swizzle math for any BC/depth/mip format -> garbled/striped textures) |
+| **Port #16** | GPU-Side 60 FPS+ (`Dead RT Cull` + `UP_QUEUE` + Async Compute + FSR 4.1.2) | **`-5 to -10 ms` GPU time** (`+15 to +30 FPS` *only after* CPU `< 16.6 ms`) | **Low–Medium** *(UP_QUEUE & FSR 4 already exist; RT cull: Med)* | **Low–Medium** (`UP_QUEUE` adds ~1 ms CPU overhead when CPU-bound — must stay OFF until GPU-bound) | **Low–Medium** (over-aggressive RT pass cull could break reflections/GI probes if a pass is still sampled; FSR 4 has minor temporal ghosting vs native) |
+
+---
+
+### Port #8: Generalized In-Place Zero-Copy Memory Above 4 GiB (The #1 Win: `-15 to -25 ms` CPU + `-3 to -5 GB` RAM)
+- **Problem:** Port #1 (`crates/victory-gpu/src/port.rs`) only maps the 185 MB 32-bit graphics heap (`at < 4 GiB`) in-place via `MapViewOfFile` + `OpenExistingHeapFromAddress1`. Every buffer and loose window above 4 GiB (`4–6.5 GB` of `shadow_total_mib`) still goes through host shadow copies, `GetWriteWatch`/write-guards, `copy_ms` (`10–18 ms`), `snap_ms`, and `back_ms`.
+- **Root Cause Limiting Extension Today:**
+  1. `xmem` creates physical page pool sections with `SEC_RESERVE` (which `OpenExistingHeapFromFileMapping` refuses), and dynamically remaps 64 KiB views via `CopyPageMappingsBatchX`.
+  2. `OpenExistingHeapFromAddress1` locks pages in the kernel and causes `VirtualFree`/`VirtualProtect` on the opened view to fail with `ERROR_INVALID_PARAMETER (87)` — which Port #1 already solved cleanly by opening the heap on **our own private alias view** (`MapViewOfFile(section, ...)`), leaving the title's views free to unmap/remap!
+- **Architectural Design:**
+  1. **Phase 8A — Static Contiguous Section Stretches Above 4 GiB (Read-Only Loose Windows & Vertex/Index Pools):**
+     - Extend `port.rs::wanted(at, len)` beyond `LOW (4 GiB)` for any view stretch (`inplace::stretch`) that:
+       - Is backed by a single contiguous section run (`Cover::Run`),
+       - Has not been remapped/scattered since creation (track a per-section `remapped_count` in `inplace::Views`),
+       - Is NOT tile-mapped (`CopyPageMappings` / sparse texture backing — tile mappings into an opened heap remove the device!).
+     - Open the stretch via **our own alias `MapViewOfFile`** + `OpenExistingHeapFromAddress1` (capped by a dedicated budget, e.g., `VICTORY_PORT_HIGH_MB=2048`, prioritizing the highest-churn dirty ranges measured by `Shadow::copy` byte counters!).
+     - Hook `xmem::title_memory_remapped` and `xmem::title_virtual_free` to call `inplace::title_memory_freeing(at, len)` + `port::forget(at, len)` *before* unmapping/freeing (and sync/drain in-flight GPU work referencing that region before unmapping our alias view).
+  2. **Phase 8B — `SEC_COMMIT` Sub-Heaps for Non-Sparse Physical Allocations:**
+     - In `crates/victory-hle/src/modules/xmem.rs`, classify `XMemAllocatePhysicalPages` / `XMemVirtualAlloc` calls that allocate contiguous non-tiled buffer pools (`flags` without tiled/sparse bits) and back them with `SEC_COMMIT` sections so `OpenExistingHeapFromFileMapping` opens them with **0.2 ms latency and zero working-set page-locking** (verified in `inplace.rs:22-27`!).
+  3. **Phase 8C — Explicit PC Upload-Ring Patches on GTA 6's GPU Allocators:**
+     - Beyond OS-level section mapping, identify and patch GTA 6's own dynamic GPU ring/frame allocators to allocate directly out of persistent `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) or mapped `OpenExistingHeap` rings — eliminating the shadow-duplication layer at the source rather than mirroring 4–6 GB of loose windows.
+  4. **Phase 8D — Smart L0 vs. L1 Placement (ReBAR / VRAM Fast Path):**
+     - Note: `OpenExistingHeapFromAddress1` / `FromFileMapping` creates a `MEMORY_POOL_L0` (system RAM) heap read over PCIe. For high-bandwidth static geometry/textures read thousands of times per frame, keep **ReBAR `GPU_UPLOAD` (`L1` VRAM)**; use **In-Place `L0`** specifically for **CPU-written per-frame dynamic buffers** (uniforms, skinning inputs, instance arrays, particle/culling upload rings) where eliminating `copy_ms` + `ask_ms` + `snap_ms` + `back_ms` yields massive net wins!
+- **Predicted Boost:** **`-15 to -25 ms`** combined across `copy_ms`, `ask_ms`, `snap_ms`, `stale_ms`, `card_ms`, and `back_ms` (**`+8 to +18 FPS`** from our current `~22 FPS` baseline, and **`+20 to +30 FPS`** compounded once below 30 ms); `-3 to -5 GB` working set & private commit; eliminates the `15,000+` page-faults/sec RAM thrash on 32 GB systems.
+- **Complexity:** **Very High** (requires tight coordination between `xmem.rs` virtual/physical section lifecycles, `inplace.rs` alias views, GPU fence draining before `VirtualFree`/`CopyPageMappings`, and reverse-engineering GTA 6's allocator rings for Phase 8C).
+- **Risk of Making Things Worse:** **High**
+  - *Stability:* Passing any sparse/tile-mapped section into `OpenExistingHeapFromAddress1` or freeing an active alias view while GPU commands are in flight causes immediate **`DXGI_ERROR_DEVICE_REMOVED` / TDR crashes**.
+  - *Performance:* Placing static high-bandwidth geometry/textures in `MEMORY_POOL_L0` (system RAM over PCIe) instead of `L1` VRAM/ReBAR can **double GPU frame time** (`+8 to +15 ms` GPU wait). *Mitigation:* Strictly restrict L0 in-place to CPU-written per-frame dynamic rings (Phase 8D) and drain GPU fences before unmapping.
+- **Risk of Graphical Glitches:** **Medium**
+  - Missing a CPU-write/GPU-read synchronization boundary on an in-place ring can cause **1-frame vertex explosions, flickering decals, or stale instance transforms** if the CPU overwrites a slice still being read by an in-flight frame. *Mitigation:* Validate ring triple-buffering lifetimes and keep `VICTORY_PORT_HIGH_MB` kill-switchable.
+- **Files:** `crates/victory-gpu/src/port.rs`, `crates/victory-gpu/src/inplace.rs`, `crates/victory-gpu/src/shadow.rs`, `crates/victory-hle/src/modules/xmem.rs`, `crates/victory-loader/src/`.
+
+---
+
+### Port #9: Binary-Patched Dirty-Write Tracking for Remaining Dynamic Buffers (`-3 to -6 ms` `ask_ms` + `-10 to -25 ms` Game-Thread Fault Stalls)
+- **Problem:** Even with fused parallel `ask_once()`, `GetWriteWatch` walks kernel page tables (`~3–6 ms/frame`), and guarded view memory triggers hundreds of SEH `PAGE_READONLY` access-violation faults per frame on GTA 6's game threads (each fault enters the Windows kernel, runs VEH, calls `VirtualProtect`, and causes a TLB shootdown across all 16 logical CPUs!).
+- **Architectural Design (Extending Port #2's `descriptor_sites.rs` Model):**
+  1. **Fault-Site Profiler (`VICTORY_FAULT_PROFILE=1`):** Add a lightweight ring/histogram inside `watch.rs`'s VEH handler that records `(RIP - image_base, fault_count, bytes_touched, target_region)` for the top 32 write-fault instruction addresses in `game_scarlett_master.exe`.
+  2. **Byte-Checked Store Instrumentation (`crates/victory-loader/src/write_sites.rs`):**
+     - Just like `descriptor_sites.rs` patched the 6 descriptor-table stores (`+0x4d9efd0`, `+0x4eec8e0`), identify the top 10–20 hot buffer/ring/staging writers (typically `rep movsb`, `vmovups`/`vmovdqu` memcpy loops, or frame-allocator bump stores).
+     - Patch each verified instruction site to mark a lock-free atomic **4 KiB / 64 KiB dirty bitmap** (`DIRTY_MAP[addr >> 16] = 1`) in 3–5 instructions — **zero kernel transition, zero `VirtualProtect`, zero TLB shootdowns, zero `GetWriteWatch`**!
+  3. **Safety Fallback:** Retain Port #2's periodic background verification (checking a rotating budget of pages per frame via write-watch/guards to catch any unpatched writer automatically and log its RIP).
+- **Predicted Boost:** **`-6 to -11 ms`** total (`-3 to -5 ms` directly on `ask_ms` + `-3 to -6 ms` on `gap` & `copy_ms` from eliminating cross-core TLB shootdowns; **`+3 to +7 FPS`** from current baseline).
+- **Complexity:** **High** (x86-64 disassembly/trampoline patching of `game_scarlett_master.exe` store loops, register preservation across SIMD/AVX/string-rep instructions, and atomic bitmap integration with `watch.rs`).
+- **Risk of Making Things Worse:** **Medium**
+  - *Stability:* Any register clobber or misaligned jump patch crashes `game_scarlett_master.exe` immediately (mitigated by exact byte-pattern assertions like `descriptor_sites.rs`).
+  - *Performance:* Instrumenting an ultra-tight inner per-byte/per-dword loop (instead of the outer block/memcpy wrapper) can slow down game threads more than `GetWriteWatch` cost. *Mitigation:* Only patch coarse block writers (`>= 64 B` per call) or outer copy functions.
+- **Risk of Graphical Glitches:** **Medium**
+  - Any unpatched secondary writer that modifies a watched buffer without setting `DIRTY_MAP` causes **frozen animations, missing newly spawned props, or stale lighting uniforms** until a background audit catches it. *Mitigation:* Mandatory rotating background checksum/guard verifier that auto-detects and logs missed RIPs.
+- **Files:** `crates/victory-loader/src/write_sites.rs` (new), `crates/victory-gpu/src/watch.rs`, `apps/victory/src/main.rs`.
+
+---
+
+### Port #10: Pipelined Dual-Stage Submission Engine (`-4 to -7 ms` Critical-Path Overlap)
+- **Problem:** `Host::submit()` (`crates/victory-gpu/src/host.rs:5834`) holds `self.submitted.lock()` across **the entire submission lifecycle** (watch ask → stale merge → refresh → deferred steps → prelude → snapshots → card_before → heap wait → `ExecuteCommandLists`). While `victory-submit` is waiting on D3D12 `ExecuteCommandLists` or `card_before` or `heaps_synced`, submission `N+1` sits completely idle in `queue::behind::Lane`!
+- **Architectural Design:**
+  1. **Speculative Ahead-of-Time Watch & Refresh Prep (`Stage 1` Thread: `victory-prep`):**
+     - Peek the next ready submission (`N+1`) in `Lane` while submission `N` is finishing `card_before` + `ExecuteCommandLists`.
+     - Overlap `N+1`'s `refresh_front` planning (`list_front` + `join_fronts`), `watch::ask_once` (for non-overlapping ranges), and `prepare_prelude` with `N`'s `take_snapshots` / `card_before` / `ExecuteCommandLists`.
+  2. **Asynchronous `send::take` Staging:**
+     - Run `send::take` (copying dirty CPU→staging runs and building `[offset, word]` scatter pairs) concurrently with `HostList::record_prelude` and `take_snapshots` using separate worker batches instead of sequentially one after another!
+  3. **Adaptive Submission Coalescing (`join_parts` Auto-Tuner & Hazard-Free Merging):**
+     - Right now `join_parts=4` is static; cutscenes (`~16 subs/frame`) and heavy city (`~20 subs/frame`) have different wait/barrier patterns. Coalesce greedily across all immediately-ready entries in `Lane` without ever stalling to wait for future entries (`join_ready_now`), minimizing submission count with **zero added `gap` latency** — and once Ports #8 and #11 remove shadow-memory CPU/GPU ordering hazards, merge across even wider submission groups!
+- **Predicted Boost:** **`-4 to -7 ms`** off `cpu_prep_ms` critical path via overlapping independent stages (`prelude` || `take_snapshots` || `send::take` || `heaps_synced`) (**`+2 to +5 FPS`** from 22 FPS, scaling to **`+8 to +12 FPS`** when total frame time is near 20–25 ms).
+- **Complexity:** **High** (splitting `Host::submit()` out of `self.submitted.lock()` requires strict lock-ordering invariants across `Shadow`, `Journal`, `HostHeap`, and D3D12 command allocators).
+- **Risk of Making Things Worse:** **Medium**
+  - *Performance:* Adding another active thread (`victory-prep`) on an 8C/16T Ryzen 7 5700X can starve GTA 6's game threads and swell `heaps_ms`/`gap` if it uses spin-waits or steals `victory-wide` workers during `ExecuteCommandLists`. *Mitigation:* Event/condvar sleep (`spin_us=0`) + strict thread-budget cap.
+  - *Stability:* Subtle lock-order inversion between Stage 1 and Stage 2 could deadlock the submit pipeline.
+- **Risk of Graphical Glitches:** **Medium**
+  - Speculatively refreshing submission `N+1` while submission `N` is still uploading or writing overlapping ranges can cause **1-frame ordering races (flickering shadows, broken skinning for a frame, or stale buffer contents)** if range-overlap checks miss an alias. *Mitigation:* Conservative address-range conflict check that forces serial fallback on any overlapping range.
+- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/queue/behind.rs`, `crates/victory-gpu/src/host/send.rs`.
+
+---
+
+### Port #11: Selective CPU-Readback Whitelisting, Read-Oracle & GPU Diff-and-Pack (`-10 to -20 ms` Async `back_ms` + Zero Core Contention)
+- **Problem:** `back_ms` still consumes **`15–31 ms` per frame** on `relay_worker` + 4 `victory-land` threads + `victory-wide` threads (`find_pieces`). Every shader-written UAV buffer is mirrored, snapshotted, GPU-hashed, read back, and dword-merged just in case the CPU might read unified console memory. On an 8C/16T CPU, burning 4–6 cores continuously on `relay_worker` directly starves `victory-submit` and GTA 6's game threads (increasing `front_ms`, `heaps_ms`, and `gap`!).
+- **Architectural Design:**
+  1. **Selective CPU-Readback Whitelisting (Zero CPU Mirror for Pure GPU-to-GPU Buffers):**
+     - Only a handful of buffers (occlusion/culling readbacks, auto-exposure metering, ocean buoyancy/physics readbacks, skinning/indirect counts, fence values) are actually read by GTA 6's CPU.
+     - Tag/whitelist those exact CPU-readback buffers via **title allocator hooks or shader-write provenance** (paired with the automatic VEH Read-Guard Oracle below so nothing is ever missed).
+     - Leave all **pure GPU-to-GPU UAV buffers 100% resident in VRAM (`DEFAULT` heap) with ZERO CPU mirror allocation, ZERO `snap_ms`, ZERO GPU hash/compare pass, ZERO PCIe fetch, ZERO `find_pieces`, ZERO `land_back`, and ZERO `stale_ms`**!
+  2. **Automatic VEH Read-Guard Oracle (Safety Net & Discovery):**
+     - For any unclassified shader-written range, keep title memory pages marked `PAGE_NOACCESS` (or read-guarded via VEH) after a shader writes them *without* copying them back.
+     - If GTA 6's CPU **actually reads** a guarded page, the VEH read-fault handler performs an on-demand synchronous copy-back of that buffer, logs its allocator/shader provenance, and permanently promotes it into the CPU-readback whitelist so physics/boats/exposure/occlusion stay 100% lossless!
+  3. **GPU Compute Diff-and-Pack Shader for Genuine CPU-Read Buffers:**
+     - For the small remaining whitelisted set of buffers the CPU actually reads, instead of fetching entire 64 KiB pieces over PCIe and scanning them on the CPU, run a compute shader that compares `card` vs `before` on the GPU and appends ONLY changed `(u32 offset, u32 value)` pairs into a compact ring buffer (`< 1 MB` per frame). `relay_worker` simply scatters those exact dwords into title memory in `< 0.5 ms`!
+- **Predicted Boost:** Eliminates **80–95% of `back_ms` (`20–30 ms → ~1–2 ms`)**, **`snap_ms` (`→ ~0.1 ms`)**, **`stale_ms` (`→ ~0.3 ms`)**, and GPU hash pass overhead; deletes CPU shadow mirrors for pure GPU UAVs; frees 4+ CPU cores on Ryzen 7 5700X for `victory-submit` and GTA 6's game threads (**`-5 to -10 ms` wall-time drop = `+4 to +9 FPS`** from current baseline, and **`+12 to +18 FPS`** compounded!).
+- **Complexity:** **Medium–High** (VEH read-guard oracle + permanent promotion table is straightforward in `watch.rs`/`shadow.rs`; GPU compute diff-and-pack shader + allocator provenance hooks are medium complexity).
+- **Risk of Making Things Worse:** **Low–Medium**
+  - *Performance:* If a hot CPU-read buffer repeatedly faults before being promoted, synchronous GPU readback stalls inside VEH will cause severe hitches (`50–200 ms` spikes). *Mitigation:* Promote a buffer to the permanent CPU-read whitelist on its **very first** read fault (so each real CPU-read buffer faults at most once per session!) and pre-seed known buffers (occlusion, exposure, ocean, fences).
+  - *Stability:* Guarding a page shared by both a shader UAV and an unrelated CPU struct on the same 4 KiB page could trigger spurious faults — solved by 4 KiB page-granularity promotion.
+- **Risk of Graphical Glitches:** **Low–Medium**
+  - *With VEH Oracle enabled:* **Very Low** — any genuine CPU read automatically triggers synchronous readback before the CPU instruction completes, preserving 100% lossless behavior.
+  - *With static whitelist ONLY (if oracle disabled):* Missing a CPU-read buffer causes **auto-exposure brightness lock/pops, broken water/boat buoyancy physics, or wrong occlusion culling (disappearing buildings)**. *Mitigation:* Always keep the VEH Read-Guard Oracle active as the safety net!
+- **Files:** `crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/watch.rs`, `crates/victory-gpu/src/land.rs`, `crates/victory-gpu/src/host/card_steps.rs`.
+
+---
+
+### Port #12: Direct Lock-Free Command Recording & Native PC Bindless Descriptors (`-5 to -12 ms` on `gap` + 8-Core CPU Saturation)
+- **Problem:** Per [findings.md](file:///C:/Users/russe/Documents/VIctory-Belobug-AMD/docs/findings.md#L20), GTA 6 issues **36,000–67,000 command list calls/frame** (`230–430 ms` total thread time across 5–8 recording threads), saturating an 8-core Ryzen 7 5700X at 80–90%. Inside `list.rs`, `draw.rs`, and `host.rs`, **every single draw call** pays translation overhead, locks `HostList::deferred`, `list.states`, `list.twins`, and `list.scratch`, and clones/patches descriptor tables per draw (`fresh_tables` `HashMap`).
+- **Architectural Design:**
+  1. **Direct Lock-Free Thread-Local Recording Fast Path:**
+     - By D3D12 API contract, only **one thread** records into a command list between `Reset()` and `Close()`. Replace `Mutex<Deferred>`, `Mutex<HashMap<usize, State>>`, `Mutex<HashMap<usize, TwinUse>>`, and `Mutex<Scratch>` with exclusive thread-local recording ownership that writes **directly into D3D12 command lists** (handed off cleanly at `Close()` / `detach()`), eliminating **~150,000–250,000 mutex lock/unlock atomic RMWs per frame**!
+  2. **Native PC Bindless Descriptor Heap Alignment & Patching (Eliminate `fresh_tables` Per-Draw Cloning):**
+     - Align/patch GTA 6's console descriptor layout directly onto **native PC D3D12 bindless heaps** (SM 6.6 `ResourceDescriptorHeap` / `SamplerDescriptorHeap` or unified descriptor-heap base offsets in translated DXIL shaders) so descriptor heaps/tables are **bound ONCE per command list** rather than cloned, remapped, and patched on every single draw call (`fresh_tables` deleted from the hot draw path)!
+  3. **Flat Cache-Friendly State Tables & Fused `VICTORY_THIN` v2:**
+     - Replace `HashMap` in `HostList::states`, `HostList::twins`, `Deferred::refreshed`, and `Deferred::gpu_written` with small open-addressed `FxHash` / `SmallVec` tables (reused via `.clear()` across list recycles — zero per-frame heap allocations).
+     - Increase `VICTORY_THIN` (`list/thin.rs`) chunk granularity and keep lists core-affine so L1/L2 caches stay hot.
+- **Predicted Boost:** `-40 to -60%` CPU time on GTA 6's recording & `victory-list-*` translation threads (**`-5 to -12 ms`** wall time on `gap` in 6,000–9,000 draw city scenes = **`+3 to +8 FPS`** from baseline, or **`+12 to +20 FPS`** when breaking past 45 FPS, dramatically relieving 5700X 8-core saturation!).
+- **Complexity:** **Medium** *(Part 1 & 3: Lock-free `HostList` + flat tables)* / **Very High** *(Part 2: Native PC Bindless Descriptors — requires coordinated root-signature, descriptor-heap, and DXIL shader rewrites across all ~25,790 shaders)*.
+- **Risk of Making Things Worse:** **Low–Medium**
+  - *Stability:* Removing `HostList` mutexes is safe per D3D12 spec, *except* if a background helper thread (`victory-submit` / `HostHeap`) inspects a list before `Close()` — mitigated by strict state-machine handoff (`Recording` -> `Closed`) with debug atomic assertions.
+  - *Shader Cache:* Bindless DXIL changes invalidate the existing shader cache and require a one-time offline rebuild (Port #14).
+- **Risk of Graphical Glitches:** **Low** *(Lock-free recording)* / **High** *(Native Bindless Descriptors)*
+  - Any off-by-one descriptor heap index, root-constant offset mismatch, or wrong `SLOT_TABLE_STRIDES` stride in bindless mode causes **scrambled textures, black/rainbow materials, missing character heads, or GPU page faults (TDR)**. *Mitigation:* Ship Parts 1 & 3 independently first (near-zero visual risk), then gate Part 2 (Bindless) behind `VICTORY_PORT_BINDLESS=1` with frame-capture parity tests.
+- **Files:** `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/list.rs`, `crates/victory-gpu/src/list/thin.rs`, `crates/victory-gpu/src/draw.rs`, `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/root.rs`.
+
+---
+
+### Port #13: Descriptor-Slot Weak Reference Reclamation & Bounded 32 GB Memory (`Zero 30-Min Bloat / Zero Transition Faults`)
+- **Problem:** In our 30-minute open-world session (`uptime_s=1828`), `loose_windows_mib` climbed to `4,084–6,480 MiB` (`shared_gpu_used_mib = 7.0 GB`, `priv_mib = 31.0 GB`, `free_phys = 1.5 GB`, `Transition Faults/sec = 15,500/s`) even with `window_budget_mb=2048`. Root cause: `HostHeap::kept` (`descriptor/host.rs:164`) pins `ID3D12Resource` references for every old buffer view ever written into a descriptor slot, keeping `references(&s.buffer) > 1` so `shadow::let_go_idle()` can never evict dead windows!
+- **Architectural Design:**
+  1. **Frame-Epoch Descriptor Slot Sweeper:** Track `last_used_frame` per `Shadow` and periodically null out (and release `ID3D12Resource` references from) `HostHeap::kept` slots pointing to loose windows untouched for `> 300` frames (`~10s`) while under `Watch`/`High` RAM pressure — immediately dropping `references(&s.buffer)` back to `1` so `let_go_idle()` reclaims gigabytes cleanly!
+  2. **Re-Materialize on Access:** If a draw later references a nulled slot through a table or bindless index, re-create the window and mirror the slot transparently on demand (zero visual artifacts).
+  3. **Result:** Keeps `ws_mib <= 19–21 GB`, `priv_mib <= 25–27 GB`, `free_phys_mib >= 6 GB`, and `Transition Faults/sec ≈ 0` indefinitely on 32 GB PCs!
+- **Predicted Boost:** **`-2 to -4 ms`** continuous reduction in Windows transition-fault drag (`15,500/s → ~0/s`), and **`+10 to +18 FPS` saved during 20–60+ minute sessions** by preventing the 32 GB RAM thrash collapse (`20 FPS → 1–5 FPS` paging storms).
+- **Complexity:** **Medium** (epoch timestamps on `Shadow`, lock-safe sweep of `HostHeap::kept`, and lazy re-materialization path when a previously evicted slot is referenced again).
+- **Risk of Making Things Worse:** **Low**
+  - *Performance:* If the idle epoch threshold is too aggressive (e.g., `< 60` frames), active-but-intermittent world buffers will get evicted and immediately re-created/re-uploaded every few seconds ("re-materialization thrash"). *Mitigation:* Only sweep when `Watch`/`High` RAM pressure is active AND `age > 300` frames (`~10s`).
+- **Risk of Graphical Glitches:** **Low–Medium**
+  - If a bindless shader indexes a descriptor slot that was nulled out and the draw-time check fails to detect & re-materialize it before GPU execution, that draw reads a null descriptor (**momentarily black/missing surface or vanished prop for 1 frame**). *Mitigation:* Only sweep non-bindless or tracked table slots first, and log every re-materialization hit in telemetry.
+- **Files:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/shadow.rs`.
+
+---
+
+### Port #14: Offline `PORT_CBV` Shader Pre-Translation & Async PSO Compilation (`Zero Traversal Stutters`)
+- **Problem:** Entering new open-world districts triggered **44–49 live shader translations/minute** for `VICTORY_PORT_CBV=1` + D3D12 PSO compiles, causing 1–5 FPS hitches (`192–668 ms` single-frame spikes).
+- **Architectural Design:**
+  1. **Offline Pre-Translation Command (`victory shaders --port-cbv`):** Run `VICTORY_PORT_CBV=1 target\release\victory.exe shaders <game_archives>` + `VICTORY_PORT_CBV=1 target\release\victory.exe warm --used` so all ~25,790 shaders and all ~4,800 used PSOs are pre-compiled in `%LOCALAPPDATA%\victory\cache\` before gameplay!
+  2. **Non-Blocking Background PSO Compilation (`pipeline/make.rs`):** When an uncached PSO is encountered mid-frame during gameplay, queue its compilation onto background low-priority workers instead of stalling the draw/submit thread (skipping only that single draw for 1–2 frames until the PSO is ready, eliminating 200–500 ms traversal stutters completely).
+- **Predicted Boost:** **`+0 ms`** steady-state average, but **eliminates `192–668 ms` single-frame traversal stutters** (`1–5 FPS` hitches when entering new districts → completely smooth frame pacing!).
+- **Complexity:** **Low** (offline `shaders` + `warm` CLI flags already exist in `apps/victory/src/main.rs`; non-blocking background PSO queue in `pipeline/make.rs` is small and self-contained).
+- **Risk of Making Things Worse:** **Low**
+  - *Performance:* Offline pre-warming has **zero runtime downside** (just a one-time ~5–15 min offline build + ~200–500 MB disk cache). Background async PSO compilation could momentarily consume CPU cores if uncapped — *Mitigation:* Cap async PSO threads to `1–2` low-priority workers (`THREAD_PRIORITY_BELOW_NORMAL`).
+- **Risk of Graphical Glitches:** **None** *(Offline pre-warming)* / **Low** *(Async PSO compile)*
+  - With async PSO compilation, a brand-new unseen shader/PSO skips its draw call for **1–2 frames (`~30–60 ms`)** while compiling in the background (tiny pop-in of a single prop/effect on first-ever sighting, then cached forever). With offline pre-warming run first, nearly zero draws are ever skipped.
+- **Files:** `crates/victory-gpu/src/pipeline/make.rs`, `apps/victory/src/main.rs`.
+
+---
+
+### Port #15: Async GPU Compute Texture Detiling (`Zero CPU Streaming Contention on 8-Core CPUs`)
+- **Problem:** When streaming world textures while driving or moving between districts, VIctory currently detiles Xbox Series X tiled/swizzled textures (`64KB_S` / `64KB_D` / RDNA micro-tile layouts) on **CPU cores** (`crates/victory-formats/src/texture.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/texture/ahead.rs`). During fast traversal, CPU detiling steals heavy cycles and L3 cache bandwidth from GTA 6's own game/render threads and `victory-submit` on the 5700X's 8 cores!
+- **Architectural Design:**
+  1. **Raw Tiled Upload Straight to GPU:** Copy the console-tiled texture bytes linearly (zero CPU swizzle math — straight `memcpy` / DMA or in-place `OpenExistingHeap` read!) into a compact upload ring buffer.
+  2. **Async Compute Detile Shader (`D3D12_COMMAND_LIST_TYPE_COMPUTE`):** Dispatch an RDNA 4 compute shader on an **Async Compute queue** that computes the exact console micro/macro tile address transform on the RX 9070 XT and scatters/packs linear texels or BC1–BC7 blocks into a GPU-local linear staging buffer (followed by `CopyTextureRegion` into the final VRAM texture, or direct UAV write for uncompressed formats).
+  3. **Zero Main-Queue Stall:** Synchronize with a lightweight queue fence so newly streamed textures appear seamlessly on the very next frame with **~0% CPU detiling cost** and zero Direct-queue stall.
+- **Predicted Boost:** **`-2 to -6 ms`** p99 frame-time reduction while driving/streaming across open-world districts (**`+1 to +4 FPS`** during traversal, plus faster texture streaming thanks to RX 9070 XT's `640 GB/s` VRAM bandwidth vs DDR4).
+- **Complexity:** **Medium** (porting `crates/victory-formats/src/texture.rs` console `64KB_S`/`64KB_D`/RDNA micro-tile address math into HLSL compute shaders covering uncompressed + BC1–BC7 block formats, mip tails, 2D arrays, and 3D volumes, plus async compute queue/fence plumbing).
+- **Risk of Making Things Worse:** **Low**
+  - *Performance:* On an idle RX 9070 XT (currently CPU-bound), GPU compute detiling is essentially free (`< 0.1 ms` per batch). Once we reach 60+ FPS and become GPU-bound, unthrottled compute detiling could compete slightly for GPU CUs — *Mitigation:* Rate-limit per-frame detile bytes (`<= 16–32 MB/frame`) on low-priority Async Compute.
+- **Risk of Graphical Glitches:** **Medium**
+  - Any bug in the HLSL tile-swizzle bit-interleaving formula for a specific format (e.g., BC7 vs BC5 normal maps, non-power-of-two mips, mip-tail packing, cube/array slices) produces **corrupted, striped, or scrambled textures** on specific assets. *Mitigation:* Automated bit-exact unit verification comparing GPU compute detile output byte-for-byte against the existing CPU detiler across every format & mip size!
+- **Files:** `crates/victory-formats/src/texture.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/texture/ahead.rs`, `crates/victory-gpu/src/upload.rs`.
+
+---
+
+### Port #16: GPU-Side 60 FPS+ Optimization (Once CPU Prep Drops Below `16.6 ms`)
+Once Ports #8–#15 bring CPU frame time below **`16.6 ms`**, the RX 9070 XT GPU (~14–22 ms at 1080p/1440p Series X) becomes the next wall to break 60 FPS+:
+1. **Dead Ray-Tracing Pass Culling (when `-RayTracing` is off):** Skip BVH build/refit and RT probe passes that produce unused outputs when RT is disabled (`docs/findings.md:89`, estimated `-3 to -5 ms` GPU time, zero visual change).
+2. **Async Copy Queue (`VICTORY_UP_QUEUE=1`) & Async Compute Overlap:** Once GPU-bound, enable `VICTORY_UP_QUEUE=1` (`host/upq.rs`, already implemented!) to move PCIe buffer uploads off the Direct queue (`-3 to -5 ms` GPU time), and route independent compute passes (skinning, culling, card hash/compare, detiling) onto Async Compute queues (`D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+3. **PC FidelityFX FSR 4.1.2 (`-Fsr4K`) / Dynamic Native Scaling:** Combine native 1080p/1440p internal render with AMD's signed FSR 4.1.2 DX12 upscaler (`cd8dfc0`) for razor-sharp 4K output at 60 FPS+ GPU frame times.
+- **Predicted Boost:** **`-5 to -10 ms` GPU frame time** (`+0 FPS` while CPU-bound today, but **`+15 to +30 FPS`** once CPU prep drops below `16.6 ms`, pushing 1080p/1440p/4K FSR 4 from `~50 FPS` to **`65–90+ FPS`**!).
+- **Complexity:** **Low–Medium** (`VICTORY_UP_QUEUE=1` and FSR 4.1.2 already exist in the codebase; dead-RT pass identification & Async Compute barrier scheduling are medium).
+- **Risk of Making Things Worse:** **Low–Medium**
+  - *Performance:* Enabling `VICTORY_UP_QUEUE=1` while still CPU-bound adds `~0.5–1.5 ms` of extra cross-queue fence/CPU overhead (net negative until GPU-bound!). *Mitigation:* Keep OFF until `gpu_wait_ms > 2 ms`.
+- **Risk of Graphical Glitches:** **Low–Medium**
+  - *Dead RT Culling:* Skipping a BVH/probe pass that an outdoor/indoor GI shader still indirectly samples can cause **flat/dark ambient lighting or missing reflections** — must verify via frame captures.
+  - *Async Compute:* Missing a cross-queue fence between Async Compute and Direct queue causes **1-frame flicker/tearing**.
+  - *FSR 4.1.2:* Minimal temporal ghosting on fast thin wires/fences compared to native 4K (zero impact on native 1080p).
+- **Files:** `crates/victory-gpu/src/host/upq.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/dxgi.rs`, `crates/victory-gpu/src/compose.rs`.
+
+---
+
+## 4. Phased Implementation Roadmap & Cumulative Target Gains
+
+| Phase | Ports Included | Target `cpu_prep_ms` (World) | Projected Cutscene FPS | Projected Open-World FPS |
+|---|---|---:|---:|---:|
+| **Current Baseline (Built Today)** | Ports #1,#2,#5,#6,#7 + Fused `ask_once` + Lock-free `wide_each_ref` + Relay Incremental Snaps + Parallel Preludes | `~26–36 ms` | **`~27–32 FPS`** | **`~21–26 FPS`** |
+| **Phase 1 (Locked 30–40 FPS Everywhere)** | **Port #11** (Selective CPU-Readback Whitelisting + Read-Oracle + GPU Diff-Pack) + **Port #13** (Descriptor Slot Reclamation) + **Port #14** (`--port-cbv` Pre-Warm) | **`~18–24 ms`** | **`~38–48 FPS`** | **`~32–40 FPS`** |
+| **Phase 2 (45–60 FPS Open World)** | **Port #8** (In-Place Zero-Copy >4 GiB + Upload-Ring Allocator Patches) + **Port #10** (Multi-Stage Pipelined Submit) + **Port #15** (Async GPU Compute Detiling) | **`~11–15 ms`** | **`~55–60+ FPS`** | **`~45–55 FPS`** |
+| **Phase 3 (60 FPS+ Everywhere)** | **Port #9** (Patched Hot Buffer Writers) + **Port #12** (Direct Lock-Free Recording & Native Bindless Descriptors) + **Port #16** (Async Compute + `UP_QUEUE` + Dead RT Cull) | **`<= 8–10 ms`** | **`60–90+ FPS`** | **`60+ FPS`** |
+
+---
+
+## 5. Verification, Safety & Rollback Criteria
+
+Every port MUST satisfy all five gates before being defaulted ON in `scripts/play.ps1`:
+1. **100% Lossless Visual Parity:** Side-by-side frame capture verification (Series X 1080p & 4K) — zero black surfaces, zero missing geometry/particles, intact character heads, intact water/boat buoyancy, intact indoor/outdoor ambient lighting.
+2. **Independent Kill Switch + Live A/B Toggle:** Every port ships behind a dedicated `VICTORY_PORT_*` env var (disabled by `scripts/play.ps1 -Safe`) and where feasible a live `live_tune.txt` toggle for 1-second live A/B measurement.
+3. **30-Minute Open-World Soak Test (32 GB RAM / 16 GB VRAM):** Zero crashes/device removals, `ws_mib <= 22 GB`, `priv_mib <= 28 GB`, `vram_used_mib <= 85%` of budget, `Pages Output/sec == 0`, `gpu_textures_mib >= 3,500 MiB`.
+4. **State-Aware Telemetry Verification:** Measured independently across `[MENU]` (`draws < 100`), `[SCENE]` (`100..3500`), and `[WORLD]` (`>= 3500`) using `ram_census.txt` X-ray stage breakdowns (`ask_ms`, `stale_ms`, `front_ms`, `snap_ms`, `snap_mb`, `card_ms`, `heaps_ms`, `back_ms`).
+5. **Hardware Note (Ryzen 7 5700X vs. 16-Core CPUs):** On 8C/16T CPUs, every new async stage MUST respect the total active thread budget (`<= 14–16` runnable threads combined with GTA 6's ~6–8 threads, with `spin_us = 0`) so helper threads never starve game threads.

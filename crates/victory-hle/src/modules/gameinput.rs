@@ -1128,10 +1128,33 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
+// shortcut: XInput has no trigger motors. The host API that drives them
+// without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+// diagnostics builds; the title sends trigger levels in slot 0x50. They are
+// felt instead through the body motors on the same side ([`fold_triggers`]).
+
+/// How strongly trigger rumble is felt through the body motors:
+/// `VICTORY_TRIGGER_RUMBLE`, 0 to 1 (default 1; 0 drops it as before).
+fn trigger_rumble() -> f32 {
+    static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *STRENGTH.get_or_init(|| {
+        std::env::var("VICTORY_TRIGGER_RUMBLE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite())
+            .map_or(1.0, |s| s.clamp(0.0, 1.0))
+    })
+}
+
+/// The title's four motor levels (left body, right body, left trigger, right
+/// trigger) as the two body motors a pad without trigger motors has: each
+/// trigger joins the body motor on its side (left: the heavy one), the
+/// stronger of the two wins, so effects that use both are not doubled.
+fn fold_triggers([low, high, left, right]: [f32; 4], strength: f32) -> (f32, f32) {
+    (low.max(left * strength), high.max(right * strength))
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1139,12 +1162,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    let (low, high) = fold_triggers(levels, trigger_rumble());
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -2101,10 +2125,22 @@ mod tests {
 
         type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
-        rumble(device, &[0.5, 1.0, 1.0, 1.0]);
+        rumble(device, &[0.5, 1.0, 0.0, 0.0]);
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+        // Trigger levels reach the body motor on their side.
+        rumble(device, &[0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0), (2, 32767, 65535)]);
+    }
+
+    #[test]
+    fn trigger_rumble_folds_into_the_body_motor_on_its_side() {
+        // Each side: the stronger of body and trigger, so nothing is doubled.
+        assert_eq!(fold_triggers([0.2, 0.0, 0.6, 0.3], 1.0), (0.6, 0.3));
+        assert_eq!(fold_triggers([0.8, 0.5, 0.6, 0.3], 1.0), (0.8, 0.5));
+        // Scaled, and off at 0 (the triggers dropped, as before).
+        assert_eq!(fold_triggers([0.0, 0.0, 1.0, 0.5], 0.5), (0.5, 0.25));
+        assert_eq!(fold_triggers([0.1, 0.2, 1.0, 1.0], 0.0), (0.1, 0.2));
     }
 
     #[test]

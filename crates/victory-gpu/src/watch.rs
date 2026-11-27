@@ -384,6 +384,7 @@ impl Ahead {
         self.most.clear();
     }
 
+    #[allow(dead_code)]
     fn take(&mut self) -> Vec<(usize, usize)> {
         self.most.clear();
         std::mem::take(&mut self.ranges)
@@ -630,6 +631,9 @@ thread_local! {
 /// before the caller copies it, so a write after the walk is in the copy or
 /// seen by the next asking; a page not found is not reset.
 fn no_reset() -> bool {
+    if let Some(live) = crate::live::ask_noreset() {
+        return live;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
         return on;
@@ -659,6 +663,9 @@ fn reset_found(found: &[usize]) {
 /// (`VICTORY_ASK_SPREAD=1`; off by default): the same askings of the same
 /// ranges, all held by the asking thread meanwhile.
 fn spread() -> bool {
+    if let Some(live) = crate::live::ask_spread() {
+        return live;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
         return on;
@@ -671,7 +678,7 @@ fn spread() -> bool {
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
 /// [`spread`] and there are enough; what each returns, in order.
 fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if !spread() || n < 4 {
+    if !spread() || n < 2 {
         return (0..n).map(each).collect();
     }
     let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -1033,79 +1040,70 @@ pub(crate) fn once() -> bool {
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
+/// refresh) in a single fused parallel pass, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    let mut spent = crate::timeline::span("asking: ahead");
+    let spent = crate::timeline::span("asking: fused once");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
-    let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
-    spent.next("asking: the rest");
-    ask_rest(ranges, true);
-    spent.end();
-}
-
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-fn ask_rest(ranges: &[(usize, usize)], held: bool) {
-    let _all = (!held).then(Asking::hold_all);
-    let mut ahead = {
-        let mut j = journal_mut();
-        j.ahead.take()
-    };
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    let mut written = Vec::new();
-    // Those not held by an asking ahead, each once.
-    let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut held_ahead = Ahead::new();
-    held_ahead.set(std::mem::take(&mut ahead));
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) || refused_as_view(start, end) {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
-            alone_ranges.push((first, last));
+    // Collect all write-watched candidate ranges once, sort and collapse
+    // overlapping spans, then merge nearby runs (<= AHEAD_GAP, <= AHEAD_MAX)
+    // including singletons in ONE pass (no separate ask_rest pass, no O(N^2)
+    // alone_ranges scan, only ONE journal_mut() lock!).
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        spent.end();
+        return;
+    }
+    pieces.sort_unstable();
+    // Collapse overlapping/contained page ranges before grouping into runs.
+    let mut deduped: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (a, b) in pieces {
+        match deduped.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => deduped.push((a, b)),
         }
     }
-    let mut ahead = held_ahead.take();
-    let answers = spread_each(alone_ranges.len(), |r| {
-        let (first, last) = alone_ranges[r];
-        #[cfg(feature = "diagnostics")]
-        let asking = std::time::Instant::now();
-        let found = kernel_written(first, last);
-        #[cfg(feature = "diagnostics")]
-        alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
-        found
-    });
-    for (&(first, last), found) in alone_ranges.iter().zip(answers) {
-        if let Some(pages) = found {
-            written.extend(pages);
-            ahead.push((first, last));
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < deduped.len() {
+        let first = deduped[i].0;
+        let mut last = deduped[i].1;
+        let mut k = i + 1;
+        while k < deduped.len()
+            && deduped[k].0 <= last + AHEAD_GAP
+            && last.max(deduped[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(deduped[k].1);
+            k += 1;
         }
+        runs.push(i..k);
+        i = k;
+    }
+    let _all = Asking::hold_all();
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for (a, w) in spread_each(runs.len(), |r| {
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        ask_run_all(&deduped[runs[r].clone()], &mut a, &mut w);
+        (a, w)
+    }) {
+        asked.extend(a);
+        written.extend(w);
     }
     note_hot(&written);
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
     if port_journal() {
-        // Renderer port #7: noted shared first (see `ask_ahead_held`).
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
+        j.kept = !asked.is_empty();
+        j.ahead.set(asked);
+        spent.end();
         return;
     }
     let mut j = journal_mut();
@@ -1114,8 +1112,37 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    j.kept = !asked.is_empty();
+    j.ahead.set(asked);
+    spent.end();
+}
+
+/// Like [`ask_run`], but also queries singleton pieces directly so one fused
+/// parallel pass handles both grouped and isolated ranges.
+fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    #[cfg(feature = "diagnostics")]
+    let asking = (pieces.len() == 1).then(std::time::Instant::now);
+    let found = kernel_written(first, last);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = asking {
+        alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), started.elapsed());
+    }
+    if let Some(pages) = found {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() == 1 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_all(a, asked, written);
+    ask_run_all(b, asked, written);
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -2298,6 +2325,9 @@ fn rest() -> std::time::Duration {
     }
     #[cfg(not(test))]
     {
+        if let Some(us) = crate::live::guard_rest_us() {
+            return std::time::Duration::from_micros(us);
+        }
         static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         if !crate::toggled!("VICTORY_GUARD_REST") {
             return std::time::Duration::ZERO;
@@ -2367,6 +2397,9 @@ fn hot_rest() -> std::time::Duration {
     if HOT_IN_TEST.get() != 0 {
         return std::time::Duration::from_millis(HOT_IN_TEST.get());
     }
+    if let Some(ms) = crate::live::guard_hot_ms() {
+        return std::time::Duration::from_millis(ms);
+    }
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_GUARD_HOT") == Some(false) {
         return std::time::Duration::ZERO;
@@ -2375,7 +2408,7 @@ fn hot_rest() -> std::time::Duration {
     let ms = *MS.get_or_init(|| {
         std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000)
     });
-    if ms == 0 || !port_guard() {
+    if ms == 0 {
         return std::time::Duration::ZERO;
     }
     std::time::Duration::from_millis(ms)

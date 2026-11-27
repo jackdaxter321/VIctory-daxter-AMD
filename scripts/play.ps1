@@ -1,34 +1,81 @@
-# Starts the title with the settings this fork is played with (README.md, "How to run it").
-#   scripts\play.ps1 -Exe <path of your own copy's executable>
+﻿# Starts the title with clean Belobug RX 9070 XT visuals + zero-glitch RAM/CPU/ReBAR optimizations.
+#   scripts\play.ps1 -Exe <path of your own copy's executable> [-Preset min|med|max]
+# -Preset min   Series X visuals at 1920x1080 output (highest FPS, exact Belobug visuals)
+# -Preset med   Series X visuals at 2560x1440 output (balanced quality & speed)
+# -Preset max   Series X native 4K (3840x2160) (highest quality)
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
-# -Build        target\diag (the default, the build all measurements are of) or target\release
+# -Build        target\release (default, LTO, fastest) or target\diag (diagnostics)
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [ValidateSet('min', 'med', 'max')][string]$Preset = 'med',
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
-    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('release', 'diag')][string]$Build = 'release',
     [hashtable]$More = @{}
 )
+$console = 'series-x'
 $settings = @{
+    # Exact original Belobug visual & pipeline flags (zero graphical regressions)
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    # Pure memory/CPU/ReBAR optimizations (zero visual changes) + head-fix per-heap stride sweep
+    # Keep ReBAR & loose window caps at 2048 MiB so 16 GB VRAM always has 3+ GB headroom for world textures!
+    VICTORY_RESIDENCY = '1'; VICTORY_ZERO_TRIM = '1'; VICTORY_WINDOW_BUDGET_MB = '2048'; VICTORY_WINDOWS_BAR_MB = '2048'
+    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1536'
+    VICTORY_DSTORAGE_STAGING_MB = '256'; VICTORY_SWEEP_PER_HEAP = '1'; VICTORY_XMA_REFILL = '1'
+    VICTORY_WIDE_SPIN = '0'; VICTORY_LAND_SPIN = '0'; VICTORY_BURY_LAG = '24'
+    VICTORY_GUARD_HOT = '50'; VICTORY_GUARD_REST = '10000'
+    # Unlock 60 FPS cap (game clock stays 1.00x)
+    VICTORY_FRAME_INTERVAL_MS = '16.667'
+    # Balanced thread pools for 8C/16T CPUs (avoids starving game threads)
+    VICTORY_THIN_THREADS = '6'; VICTORY_WIDE_THREADS = '6'; VICTORY_LAND_THREADS = '4'; VICTORY_UNDER_THREADS = '4'; VICTORY_VIEW_THREADS = '4'
+    VICTORY_LOG = 'warn'
 }
-if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
+if ($Build -eq 'diag') {
+    $settings.VICTORY_D3D12_DRED = 'light'
+    $settings.VICTORY_LOG = 'info'
+}
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
+    $settings.Remove('VICTORY_WINDOWS_BAR_MB')
+    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
 } else {
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_REFRESH_FRONT = '1'
+    $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_ASK_SPREAD = '1'
+    # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7) — massive CPU prep reduction!
+    $settings.VICTORY_PORT_CONSTANTS = '1'
+    $settings.VICTORY_PORT_DESCRIPTORS = '1'
+    $settings.VICTORY_PORT_CBV = '1'
+    $settings.VICTORY_PORT_GUARD = '1'
+    $settings.VICTORY_PORT_JOURNAL = '1'
+}
+switch ($Preset) {
+    'min' {
+        $console = 'series-x'
+        $settings.VICTORY_OUTPUT = '1920x1080'
+    }
+    'med' {
+        $console = 'series-x'
+        $settings.VICTORY_OUTPUT = '2560x1440'
+    }
+    'max' {
+        $console = 'series-x'
+    }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr4K) {
+    $console = 'series-x'
+    $settings.Remove('VICTORY_OUTPUT')
+    $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant()
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
@@ -47,4 +94,4 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try { & $victory run $Exe --console $console --execute } finally { Pop-Location }

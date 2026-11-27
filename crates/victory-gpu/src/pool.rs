@@ -46,11 +46,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
         return;
     }
-    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
-    // spares while the system is short of memory, and idle blocks let go now,
-    // not at the pool's next allocation.)
+    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a + bounded
+    // 32 GiB spare cap: keep at most STAGING_KEPT (512 MiB) empty texture
+    // blocks on <= 32 GiB hosts instead of SPARE_KEPT (4 GiB), so WDDM
+    // commit does not bloat by 3.5 GiB before pressure triggers, while still
+    // keeping warm blocks to prevent texture churn.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let mut limit = spares(memory, crate::host::keep_freed() && !pressure);
+    if crate::residency::limited_host_ram() {
+        limit = limit.min(STAGING_KEPT);
+    }
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -375,6 +380,24 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+}
+
+/// Current bytes committed by the staging block pool (for RAM census).
+pub(crate) fn staging_pool_bytes() -> u64 {
+    STAGING.try_lock().map_or(0, |p| p.blocks() as u64 * BLOCK)
+}
+
+/// Emergency OOM reclaim (Fritchii cfd69216): immediately drop every empty
+/// staging block (0 spare kept) without blocking if the pool is already locked
+/// on the current thread (e.g. during `pool::staging` growth).
+pub(crate) fn reclaim_idle() -> u64 {
+    let Ok(mut pool) = STAGING.try_lock() else {
+        return 0;
+    };
+    let before = pool.blocks();
+    pool.reclaim(now(), 0, true);
+    let after = pool.blocks();
+    (before.saturating_sub(after) as u64) * BLOCK
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.

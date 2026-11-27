@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_OUTOFMEMORY, ERROR_PAGEFILE_QUOTA, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -22,11 +23,13 @@ use windows_sys::Win32::System::Memory::{
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS, PSAPI_WORKING_SET_EX_INFORMATION,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -137,22 +140,33 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut alloc_once = || {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
+    };
+    let at = if kind & MEM_COMMIT != 0 {
+        retry_at_commit_limit("virtual memory", size, || {
+            let p = alloc_once();
+            (!p.is_null()).then_some(p)
+        })
+        .unwrap_or(std::ptr::null_mut())
+    } else {
+        alloc_once()
     };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -690,6 +704,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    register_section(&section);
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -1445,6 +1460,15 @@ fn asked_threads() -> Option<usize> {
 static BUSY: (Mutex<Option<std::time::Instant>>, AtomicU64, std::sync::atomic::AtomicBool) =
     (Mutex::new(None), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
 
+/// Active guest map/unmap calls (Fritchii c8761981 & fcf026bf): the zero-page
+/// trimmer gives way before every 1 MiB `VirtualUnlock` chunk while this is
+/// non-zero so guest mapping never stalls on Windows' address-space lock.
+static GUEST_MAPPING_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Total 64 KiB physical pages mapped since startup (for detecting nonstop
+/// streaming phases in the zero-page trimmer, Fritchii c8761981).
+static GUEST_MAPPED_PAGES: AtomicU64 = AtomicU64::new(0);
+
 /// Counts the time a mapping call of the title's takes, as long as it lives.
 /// More than a quarter of a window, and the calls are what loading waits for
 /// (one thread of the title's makes them); less than a twentieth, they are
@@ -1453,6 +1477,7 @@ struct Busy(std::time::Instant);
 
 impl Busy {
     fn begin() -> Busy {
+        GUEST_MAPPING_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
         Busy(std::time::Instant::now())
     }
 }
@@ -1464,6 +1489,7 @@ fn busy_after(was: bool, spent: std::time::Duration, window: std::time::Duration
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        GUEST_MAPPING_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
@@ -1777,7 +1803,360 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    GUEST_MAPPED_PAGES.fetch_add((len / PAGE).max(1) as u64, Ordering::Relaxed);
     true
+}
+
+/// Windows errors that indicate the system commit limit (RAM + pagefile) was
+/// reached (Fritchii 10ca7744).
+fn is_out_of_commit(error: i32) -> bool {
+    matches!(
+        error as u32,
+        ERROR_COMMITMENT_LIMIT
+            | ERROR_NOT_ENOUGH_MEMORY
+            | ERROR_OUTOFMEMORY
+            | ERROR_NO_SYSTEM_RESOURCES
+            | ERROR_PAGEFILE_QUOTA
+    )
+}
+
+/// Retries a commit call when Windows refuses it at the commit limit
+/// (Fritchii 10ca7744): triggers `victory_gpu::emergency_reclaim()` immediately
+/// to free idle GPU/staging caches, then retries every 50 ms for up to 5 s
+/// while Windows' system-managed pagefile expands or sweeps finish.
+/// Only runs on the failure path; zero overhead on normal commits.
+fn retry_at_commit_limit<T>(
+    what: &str,
+    bytes: usize,
+    mut attempt: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    if let Some(v) = attempt() {
+        return Some(v);
+    }
+    let first_err = std::io::Error::last_os_error();
+    let Some(code) = first_err.raw_os_error() else {
+        return None;
+    };
+    if !is_out_of_commit(code) {
+        return None;
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let reclaimed = victory_gpu::emergency_reclaim();
+    let quiet_log = LOGGED.fetch_add(1, Ordering::Relaxed) >= 8;
+    if !quiet_log {
+        tracing::warn!(
+            bytes,
+            what,
+            reclaimed_mib = reclaimed >> 20,
+            error = %first_err,
+            "Windows commit limit hit: reclaimed idle GPU caches and retrying for up to 5 s"
+        );
+    }
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(5);
+    let mut last_code = code as u32;
+    while started.elapsed() < limit {
+        if let Some(v) = attempt() {
+            if !quiet_log {
+                tracing::info!(
+                    bytes,
+                    what,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "commit recovered after waiting at Windows commit limit"
+                );
+            }
+            return Some(v);
+        }
+        let err = std::io::Error::last_os_error();
+        if let Some(c) = err.raw_os_error() {
+            last_code = c as u32;
+            if !is_out_of_commit(c) {
+                return None;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Restore the commit-limit error code for the caller's `commit_refused`.
+    // SAFETY: sets thread-local Win32 last error.
+    unsafe { SetLastError(last_code) };
+    None
+}
+
+/// Live physical-page sections tracked as weak references for the background
+/// zero-page working-set trimmer (Fritchii 7337609e / fcf026bf / c8761981).
+static SECTIONS: Mutex<Vec<std::sync::Weak<Section>>> = Mutex::new(Vec::new());
+
+/// Cumulative bytes of all-zero resident section pages trimmed from the
+/// process working set since startup.
+static ZERO_TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn zero_trim_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        if on_wine() {
+            return false;
+        }
+        match std::env::var("VICTORY_ZERO_TRIM") {
+            Ok(v) => v.trim() != "0",
+            Err(_) => {
+                let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+                // SAFETY: valid sized MEMORYSTATUSEX struct.
+                let ok = unsafe { GlobalMemoryStatusEx(&mut status) != 0 };
+                ok && status.ullTotalPhys <= (32u64 << 30)
+            }
+        }
+    });
+    *ON
+}
+
+fn register_section(section: &Arc<Section>) {
+    {
+        let mut list = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(section));
+    }
+    if zero_trim_enabled() {
+        ensure_zero_trim_thread();
+    }
+}
+
+fn ensure_zero_trim_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("xmem-zero-trim".into())
+            .spawn(zero_trim_loop);
+    });
+}
+
+/// 4 KiB OS page size for `K32QueryWorkingSetEx` and `VirtualUnlock`.
+const OS_PAGE: usize = 4096;
+/// Max bytes per `VirtualUnlock` call: 256 × 4 KiB = 1 MiB (Fritchii fcf026bf:
+/// avoids 30-46 ms address-space lock stalls on guest map/protect calls).
+const UNLOCK_CHUNK_BYTES: usize = 256 * OS_PAGE;
+/// Flush pending zero pages every 4096 OS pages = 16 MiB (Fritchii 7337609e
+/// `FRITCHII_ZERO_TRIM_BATCH`: prevents working-set spikes during a pass).
+const TRIM_BATCH_PAGES: usize = 4096;
+
+#[derive(Default)]
+struct ZeroTrimStats {
+    resident_bytes: u64,
+    trimmed_bytes: u64,
+    unlock_calls: u64,
+    longest_call_us: u64,
+}
+
+/// Unlocks `pages` (4 KiB aligned addresses) from the process working set in
+/// contiguous runs split into <= 1 MiB `VirtualUnlock` chunks, giving way to
+/// active guest map/unmap calls before every chunk (Fritchii c8761981 & fcf026bf).
+fn unlock_zero_pages(pages: &mut Vec<usize>, stats: &mut ZeroTrimStats) {
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut i = 0;
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j] == pages[j - 1] + OS_PAGE {
+            j += 1;
+        }
+        let run_end = pages[j - 1] + OS_PAGE;
+        let mut begin = pages[i];
+        while begin < run_end {
+            let end = (begin + UNLOCK_CHUNK_BYTES).min(run_end);
+            // Give way to guest map/unmap calls sharing Windows' address-space
+            // lock (at most 20 ms per chunk, Fritchii c8761981).
+            if GUEST_MAPPING_IN_FLIGHT.load(Ordering::Relaxed) > 0 {
+                let wait_start = std::time::Instant::now();
+                while GUEST_MAPPING_IN_FLIGHT.load(Ordering::Relaxed) > 0
+                    && wait_start.elapsed() < std::time::Duration::from_millis(20)
+                {
+                    std::thread::yield_now();
+                }
+            }
+            let call_start = std::time::Instant::now();
+            // SAFETY: `[begin, end)` lies inside a live `Arc<Section>`'s mapped
+            // committed `Section::window`. Calling `VirtualUnlock` on unlocked
+            // pages is a documented Win32 hint that drops them from the working
+            // set without altering page protections or contents.
+            unsafe { VirtualUnlock(begin as *const c_void, end - begin) };
+            let us = call_start.elapsed().as_micros() as u64;
+            stats.longest_call_us = stats.longest_call_us.max(us);
+            stats.unlock_calls += 1;
+            stats.trimmed_bytes += (end - begin) as u64;
+            begin = end;
+        }
+        i = j;
+    }
+    pages.clear();
+}
+
+/// Scans a single `Section`'s already-mapped `Section::window` for resident
+/// all-zero 4 KiB pages and trims them out of the working set (both the
+/// section's own window PTE and any title-view alias PTEs from `SHOWN`, so
+/// Windows actually releases the underlying physical page frame). Never
+/// creates a new mapping, never dereferences title-view addresses (avoiding
+/// `watch.rs` guards), and never touches non-resident pages (queries
+/// `K32QueryWorkingSetEx` first so paged-out pages are never faulted in).
+fn trim_section_zeros(section: &Arc<Section>, stats: &mut ZeroTrimStats) {
+    let Some(&base) = section.window.get() else {
+        return;
+    };
+    if base == 0 {
+        return;
+    }
+    const PAGES_PER_SLICE: usize = PAGE / OS_PAGE; // 16
+    let process = unsafe { GetCurrentProcess() };
+    let mut batch: Vec<usize> = Vec::with_capacity(TRIM_BATCH_PAGES);
+    let mut ws = [PSAPI_WORKING_SET_EX_INFORMATION {
+        VirtualAddress: std::ptr::null_mut(),
+        VirtualAttributes: unsafe { std::mem::zeroed() },
+    }; PAGES_PER_SLICE];
+
+    for slice_idx in 0..section.pages {
+        if section.committed[slice_idx / 64].load(Ordering::Acquire) >> (slice_idx % 64) & 1 == 0 {
+            continue;
+        }
+        let slice_base = base + slice_idx * PAGE;
+        for (k, entry) in ws.iter_mut().enumerate() {
+            entry.VirtualAddress = (slice_base + k * OS_PAGE) as *mut c_void;
+            // SAFETY: zeroing a POD union.
+            entry.VirtualAttributes = unsafe { std::mem::zeroed() };
+        }
+        // SAFETY: querying working-set residency for 16 valid mapped pages.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                process,
+                ws.as_mut_ptr().cast(),
+                size_of_val(&ws) as u32,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let mut zero_mask: u16 = 0;
+        for (k, entry) in ws.iter().enumerate() {
+            // Bit 0 of `Flags` is `Valid` (resident in physical RAM).
+            // SAFETY: reading `Flags` field of `PSAPI_WORKING_SET_EX_BLOCK`.
+            let valid = unsafe { entry.VirtualAttributes.Flags & 1 != 0 };
+            if !valid {
+                continue;
+            }
+            stats.resident_bytes += OS_PAGE as u64;
+            let page_addr = slice_base + k * OS_PAGE;
+            // SAFETY: `section` is held alive by the caller's `Arc<Section>`,
+            // `slice_idx` is committed, and `page_addr` is 4 KiB aligned.
+            if unsafe { victory_gpu::is_page_zero(page_addr as *const u8, OS_PAGE) } {
+                zero_mask |= 1u16 << k;
+                batch.push(page_addr);
+            }
+        }
+        if zero_mask != 0 {
+            // Also unlock any title-view aliases of these zero pages so both
+            // PTEs leave the working set (read-only lookup, never dereferenced).
+            let aliases = {
+                let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+                shown.at(&Slice { section: section.clone(), index: slice_idx })
+            };
+            for (alias_base, _) in aliases {
+                for k in 0..PAGES_PER_SLICE {
+                    if zero_mask & (1u16 << k) != 0 {
+                        batch.push(alias_base + k * OS_PAGE);
+                    }
+                }
+            }
+            if batch.len() >= TRIM_BATCH_PAGES {
+                unlock_zero_pages(&mut batch, stats);
+            }
+        }
+    }
+    unlock_zero_pages(&mut batch, stats);
+}
+
+fn zero_trim_pass() -> ZeroTrimStats {
+    let sections: Vec<Arc<Section>> = {
+        let mut list = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|w| match w.upgrade() {
+            Some(s) => {
+                live.push(s);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    let mut stats = ZeroTrimStats::default();
+    for section in &sections {
+        trim_section_zeros(section, &mut stats);
+    }
+    let total = ZERO_TRIMMED_BYTES.fetch_add(stats.trimmed_bytes, Ordering::Relaxed) + stats.trimmed_bytes;
+    victory_gpu::note_zero_trimmed(total);
+    stats
+}
+
+fn zero_trim_loop() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: lowering priority of our own background thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+
+    let mut interval = std::time::Duration::from_secs(15);
+    let max_interval = std::time::Duration::from_secs(60);
+
+    loop {
+        // Sleep in 1 s ticks so `live_tune.txt` (`zero_trim_now = 1`) wakes the
+        // pass immediately without restarting.
+        let mut forced = false;
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < interval {
+            if victory_gpu::take_zero_trim_request() {
+                forced = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+
+        // Wait for quiet mapping windows before scanning (up to 10 × 500 ms = 5 s,
+        // threshold 32 MiB = 512 × 64 KiB pages, Fritchii c8761981).
+        let mut mapping_nonstop = !forced;
+        for _ in 0..if forced { 0 } else { 10 } {
+            let before = GUEST_MAPPED_PAGES.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let after = GUEST_MAPPED_PAGES.load(Ordering::Relaxed);
+            if after.saturating_sub(before) < 512 {
+                mapping_nonstop = false;
+                break;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let stats = zero_trim_pass();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        if stats.trimmed_bytes >= 16 << 20 {
+            tracing::info!(
+                trimmed_mib = stats.trimmed_bytes >> 20,
+                resident_mib = stats.resident_bytes >> 20,
+                total_trimmed_mib = ZERO_TRIMMED_BYTES.load(Ordering::Relaxed) >> 20,
+                elapsed_ms,
+                unlock_calls = stats.unlock_calls,
+                longest_call_ms = format_args!("{:.1}", stats.longest_call_us as f64 / 1000.0),
+                mapping_nonstop,
+                "xmem zero-page pass trimmed all-zero guest pages from working set"
+            );
+        }
+
+        if stats.trimmed_bytes < 8 << 20 {
+            interval = (interval * 2).min(max_interval);
+        } else if mapping_nonstop {
+            interval = (interval * 2).max(std::time::Duration::from_secs(60)).min(max_interval);
+        } else {
+            interval = std::time::Duration::from_secs(10);
+        }
+    }
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1785,8 +2164,13 @@ fn commit(base: usize, len: usize) -> bool {
     if on_wine() {
         return true; // sections are committed whole there
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if retry_at_commit_limit("physical pages", len, || {
+        // SAFETY: `[base, base + len)` is a view of a reserved section.
+        let p = unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+        (!p.is_null()).then_some(())
+    })
+    .is_some()
+    {
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
@@ -2686,5 +3070,61 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn zero_page_trim_unlocks_only_all_zero_resident_pages_and_preserves_data() {
+        // Allocate 4 × 64 KiB physical pages (64 × 4 KiB OS pages) in one section.
+        let pages = allocate(4);
+        let mut win = page_window(&pages, 0, 4 * PAGE).expect("committed section window");
+        let bytes = win.bytes();
+        // Touch every 4 KiB page so all 64 OS pages are resident in the working set:
+        // slice 0: all zeros (touched via write of 0), slice 1: non-zero pattern,
+        // slice 2: all zeros, slice 3: first 4 KiB non-zero, remaining 15 × 4 KiB zero.
+        bytes[0..PAGE].fill(0);
+        bytes[PAGE..2 * PAGE].fill(0xAB);
+        bytes[2 * PAGE..3 * PAGE].fill(0);
+        bytes[3 * PAGE..3 * PAGE + OS_PAGE].fill(0xCD);
+        bytes[3 * PAGE + OS_PAGE..4 * PAGE].fill(0);
+        // Grab the section Arc from the page table.
+        let section = {
+            let table = page_table();
+            table.pages.get(&pages[0]).expect("section").section.clone()
+        };
+        let mut stats = ZeroTrimStats::default();
+        trim_section_zeros(&section, &mut stats);
+        // 16 (slice 0) + 16 (slice 2) + 15 (slice 3) = 47 zero 4 KiB pages = 188 KiB.
+        assert_eq!(stats.trimmed_bytes, 47 * OS_PAGE as u64);
+        assert!(stats.unlock_calls >= 1);
+        // Non-zero and zero contents must remain 100% intact after VirtualUnlock.
+        assert!(bytes[0..PAGE].iter().all(|&b| b == 0));
+        assert!(bytes[PAGE..2 * PAGE].iter().all(|&b| b == 0xAB));
+        assert!(bytes[2 * PAGE..3 * PAGE].iter().all(|&b| b == 0));
+        assert!(bytes[3 * PAGE..3 * PAGE + OS_PAGE].iter().all(|&b| b == 0xCD));
+        assert!(bytes[3 * PAGE + OS_PAGE..4 * PAGE].iter().all(|&b| b == 0));
+        drop(win);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn commit_limit_retry_recovers_after_transient_refusal() {
+        assert!(is_out_of_commit(ERROR_COMMITMENT_LIMIT as i32));
+        assert!(is_out_of_commit(ERROR_NO_SYSTEM_RESOURCES as i32));
+        assert!(is_out_of_commit(ERROR_PAGEFILE_QUOTA as i32));
+        assert!(!is_out_of_commit(5)); // ERROR_ACCESS_DENIED must not retry
+
+        let mut tries = 0u32;
+        let recovered = retry_at_commit_limit("test", PAGE, || {
+            tries += 1;
+            if tries < 3 {
+                // SAFETY: simulate ERROR_COMMITMENT_LIMIT on first two tries.
+                unsafe { SetLastError(ERROR_COMMITMENT_LIMIT) };
+                None
+            } else {
+                Some(42usize)
+            }
+        });
+        assert_eq!(recovered, Some(42));
+        assert_eq!(tries, 3);
     }
 }
