@@ -653,11 +653,40 @@ Captured from an extended **58-minute live open-world session (`PID 9560`, commi
 
 ---
 
-### 7.4 Summary Priority & Difficulty Table (New Backlog Items)
+### 7.4 Issue #4: Person on the Other End of Phone Calls Cannot Be Heard (Status: Pending)
+
+- **User-Observed Symptom:** During in-game phone calls, the remote caller ("the person on the other side of the phone") is completely silent / cannot be heard (while local dialogue / ambient audio still plays).
+- **Root-Cause Candidates to Audit (Exact Code Paths):**
+  1. **Controller Speaker / Communications Audio Endpoint Routing (Most Likely on PS4/DS4Windows + Windows):**
+     - Rockstar/RAGE titles (GTA V / GTA 6) often route remote phone-call dialogue to a **secondary audio endpoint** — either the controller speaker / headset (`GameInput` audio endpoint) or Windows' **`eCommunications` / `AudioCategory_Communications`** WASAPI role instead of the main `eConsole` / `eMultimedia` render device.
+     - With a PS4 controller connected via USB/Bluetooth + DS4Windows, Windows frequently exposes a `Headset Earphone (Wireless Controller)` endpoint that can silently swallow `eCommunications` / controller-routed voice streams if the user isn't listening through the controller jack, OR VIctory's HLE stubs for controller/headset audio endpoints may return silence/unconnected.
+  2. **Unimplemented SHAPE Audio Coprocessor Filter/EQ/SRC Units (`crates/victory-hle/src/modules/audio.rs:231, 886`):**
+     - `acphal.dll` currently executes only XMA contexts (`ENABLE_XMA` / `ADVANCE_XMA_READ`). All other SHAPE hardware units (**rate conversion, EQ/compression, filter/volume — e.g., a hardware telephone bandpass/EQ filter — and DMA**) are acknowledged without executing (`audio.rs:886`).
+     - If GTA 6 routes remote phone voices through a SHAPE bandpass/EQ/SRC context or flowgraph, its output ring stays all zeros (silent).
+  3. **`xapu.dll` Processing Kind or Voice-Band Opus/SILK Edge Case (`crates/victory-hle/src/modules/apu.rs:35`):**
+     - `apu.rs` currently implements only `DECODE_OPUS = 1` (other `XApuConnect` process kinds return `E_NOTIMPL`). Phone voice banks may use a different `XApu` process kind, narrowband/SILK Opus packet mode, or channel/sample-rate layout (`DEINTERLEAVED_OUTPUT` / mono voice) that is rejected or decoded as silence.
+  4. **XMA Context / Sample-Rate / Refill Edge Case (`crates/victory-hle/src/modules/audio.rs`):**
+     - Phone voice streams may use a distinct XMA context bitfield, sample rate, or refill sequence that stops advancing or produces silent blocks.
+
+- **Investigation & Fix Plan (When Scheduled):**
+  1. Reproduce an in-game phone call with `VICTORY_LOG=info` (or `debug`) and check:
+     - Does `audio.rs:871` log `"first coprocessor command of this kind"` for any non-XMA SHAPE command during a phone call?
+     - Does `apu.rs` log any `E_NOTIMPL` / `BAD_PACKET` / `E_INVALIDARG` errors during a phone call?
+     - Does GTA 6 open a second WASAPI `IAudioClient` (e.g. `eCommunications` or controller speaker device) or query `IGameInputDevice::GetAudioEndpointId`?
+  2. Check Windows Sound Control Panel for whether a PS4 `Wireless Controller` audio device is active as Default Communications Device.
+  3. Fix whichever layer swallows the voice stream: redirect `eCommunications`/controller-speaker audio to the primary render endpoint (or mix it in), implement the missing SHAPE pass-through/filter or `xapu` mode, or fix the voice codec decode.
+- **Estimated Difficulty:** **Low** (if Windows/WASAPI endpoint routing or pass-through) to **Medium** (if missing SHAPE filter/SRC unit or `xapu`/XMA codec edge case).
+- **Risk of Graphical Glitches:** **None** (audio-only subsystem).
+- **Files:** `crates/victory-hle/src/modules/audio.rs`, `crates/victory-hle/src/modules/apu.rs`, `crates/victory-hle/src/modules/gameinput.rs`.
+
+---
+
+### 7.5 Summary Priority & Difficulty Table (New Backlog Items)
 
 | Item | Issue | Impact | Difficulty | Visual Risk | Recommended Order |
 |---|---|---|---|---|---|
 | **7.3** | **Stuttery / Crackling Audio** (`XMA` single thread + `2 ms` timer + `TITLE_PRIORITIES=0` + sync Opus) | High QoL win (clean audio even in shootouts) | **Low–Medium** | **None** | **1st** (quickest, zero visual risk) |
+| **7.4** | **Silent Remote Phone Caller** (WASAPI `eCommunications`/controller speaker routing vs SHAPE filter vs `xapu`/XMA) | High QoL win (hear full story/mission phone calls) | **Low–Medium** | **None** | **1st** (diagnose alongside 7.3 audio pass) |
 | **7.1A** | **Port #13D Safe Slot Reclamation Rebuild** (`unmapped == true` only — already staged in `descriptor/host.rs`) | Fixes `6.5 FPS` thrash & live bindless slot nulling | **Trivial** (already written, just build) | **None** (fixes a regression) | **1st (bundle with build)** |
 | **7.1B/C** | **Tree Flickering & White Checkerboard Bushes** (Grassrivers `-Safe` bisect + `VS_Octa*Wind*` / `gpu_detile` / `VRAM` audit) | Restores 100% clean outdoor foliage | **Medium–High** | **Fixes glitches** | **2nd** |
 | **7.2** | **Shootout Slowdowns & 58m RAM/VRAM Bloat** (`copy_mb = 65.8 MB`, `back_ms = 21.5 ms`, `vram = 100.6%`, `priv = 46 GB`) | Restores smooth combat & long-session stability | **Medium–High** | **Low** | **3rd** (pairs with Phase 2 Ports #28/#27/#26) |
