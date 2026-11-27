@@ -657,12 +657,14 @@ pub fn emergency_reclaim() -> u64 {
     let _reset = Reset;
 
     let scratch = trim_spare_chunks_try();
+    let upload_pool = trim_upload_pool_try();
     let pool = crate::pool::reclaim_idle();
     let windows = crate::shadow::let_go_idle_urgent();
     let tex = crate::texture::let_go_idle_urgent();
     crate::pipeline::trim_library();
     bury_try(FINISHED.load(Ordering::Acquire));
     let total = scratch
+        .saturating_add(upload_pool)
         .saturating_add(pool)
         .saturating_add(windows)
         .saturating_add(tex);
@@ -2769,7 +2771,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    /// `(resource, mapped_ptr, cap_bytes, is_shared)` — recycled to `UPLOAD_POOL`
+    /// on `clear_reuse()` when `references(&resource) == 1`.
+    uploads: Vec<(ID3D12Resource, usize, u64, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2813,14 +2817,71 @@ struct Deferred {
     indirect_readable: usize,
 }
 
+/// Port #24F: Size-bucketed pool for `HostList::upload` mapped buffers
+/// (`64 KiB..=4 MiB`, capped at 32 MiB total), eliminating recurring
+/// `CreateCommittedResource` + `MakeResident` + `mapped()` syscalls on
+/// `victory-list` threads.
+const UPLOAD_POOL_MIN: u64 = 64 << 10;
+const UPLOAD_POOL_MAX: u64 = 4 << 20;
+const UPLOAD_POOL_CAP: u64 = 32 << 20;
+
+fn upload_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_UPLOAD_POOL").is_none_or(|v| v != "0"))
+}
+
+struct PooledUpload {
+    buffer: ID3D12Resource,
+    data: usize,
+    cap: u64,
+    shared: bool,
+}
+
+static UPLOAD_POOL: Mutex<(Vec<PooledUpload>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn take_pooled_upload(cap: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = pool.0.iter().position(|u| u.cap == cap && u.shared == shared)?;
+    let item = pool.0.swap_remove(pos);
+    pool.1 = pool.1.saturating_sub(item.cap);
+    Some((item.buffer, item.data as *mut u8))
+}
+
+fn return_pooled_upload(buffer: ID3D12Resource, data: usize, cap: u64, shared: bool) {
+    if !upload_pool_on() || data == 0 || cap < UPLOAD_POOL_MIN || cap > UPLOAD_POOL_MAX {
+        return;
+    }
+    if references(&buffer) != 1 {
+        return;
+    }
+    let Ok(mut pool) = UPLOAD_POOL.try_lock() else {
+        return;
+    };
+    if pool.1.saturating_add(cap) > UPLOAD_POOL_CAP {
+        return;
+    }
+    pool.1 += cap;
+    pool.0.push(PooledUpload { buffer, data, cap, shared });
+}
+
+fn trim_upload_pool_try() -> u64 {
+    let Ok(mut pool) = UPLOAD_POOL.try_lock() else {
+        return 0;
+    };
+    let freed = pool.1;
+    pool.0.clear();
+    pool.1 = 0;
+    freed
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, data: *mut u8, size: u64, shared: bool) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, data as usize, size, shared));
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2838,7 +2899,9 @@ impl Deferred {
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.upload_bytes = 0;
         self.copies.clear();
-        self.uploads.clear();
+        for (buf, data, cap, shared) in self.uploads.drain(..) {
+            return_pooled_upload(buf, data, cap, shared);
+        }
         self.kept.clear();
         self.bound.clear();
         self.refreshed.clear();
@@ -7825,14 +7888,28 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset. Port #24F: reuses size-bucketed pooled buffers (`<= 4 MiB`) to
+    /// avoid per-upload `CreateCommittedResource` + `MakeResident` + `mapped()`.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let shared = card_steps::stage() > 1;
+        let poolable = upload_pool_on() && size > 0 && size <= UPLOAD_POOL_MAX;
+        let alloc_size = if poolable {
+            size.max(UPLOAD_POOL_MIN).next_power_of_two()
+        } else {
+            size
+        };
+        let (buffer, data) = if poolable && let Some(reused) = take_pooled_upload(alloc_size, shared) {
+            reused
+        } else if shared {
+            let made = host.shared_buffer(alloc_size)?;
+            name(&made.0, || format!("list upload {alloc_size:#x}"));
+            made
+        } else {
+            let made = host.upload_buffer(alloc_size)?;
+            name(&made.0, || format!("list upload {alloc_size:#x}"));
+            made
+        };
+        self.deferred().hold_upload(buffer.clone(), data, alloc_size, shared);
         Some((buffer, data))
     }
 
@@ -7862,7 +7939,7 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            self.deferred().hold_upload(buffer.clone(), std::ptr::null_mut(), len, false);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the

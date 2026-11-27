@@ -1499,6 +1499,16 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Port #24F: Generation counter bumped (under `views_write()`) whenever
+/// `forget()` invalidates any view entry, allowing lock-free thread-local
+/// `view_at()` caching without contending on the global `VIEWS` RwLock.
+static VIEWS_FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn view_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_VIEW_CACHE").is_none_or(|v| v != "0"))
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1510,6 +1520,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    VIEWS_FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1524,6 +1535,7 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    VIEWS_FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1531,6 +1543,45 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if view_cache_on() {
+                use std::sync::atomic::Ordering::Acquire;
+                const SLOTS: usize = 256;
+                thread_local! {
+                    static VIEW_CACHE: std::cell::RefCell<Vec<(u32, u32, u64, Option<View>)>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let g1 = VIEWS_FORGET_GEN.load(Acquire);
+                if g1 & 1 == 1 {
+                    let slot = (i as usize) & (SLOTS - 1);
+                    let hit = VIEW_CACHE.with(|c| {
+                        let c = c.borrow();
+                        c.get(slot).and_then(|(ci, cg, cgen, cv)| {
+                            (*ci == i && *cg == generation && *cgen == g1).then(|| cv.clone()).flatten()
+                        })
+                    });
+                    if let Some(v) = hit {
+                        if VIEWS_FORGET_GEN.load(Acquire) == g1 {
+                            return Some(v);
+                        }
+                    }
+                }
+                let views = views_read();
+                let g = VIEWS_FORGET_GEN.load(Acquire);
+                let (view, current) = views.list.get(i as usize)?;
+                let found = (*current == generation).then(|| view.clone())?;
+                drop(views);
+                if g & 1 == 1 {
+                    let slot = (i as usize) & (SLOTS - 1);
+                    VIEW_CACHE.with(|c| {
+                        let mut c = c.borrow_mut();
+                        if c.is_empty() {
+                            c.resize_with(SLOTS, || (u32::MAX, 0, 0, None));
+                        }
+                        c[slot] = (i, generation, g, Some(found.clone()));
+                    });
+                }
+                return Some(found);
+            }
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())

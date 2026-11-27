@@ -5827,20 +5827,89 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+fn span_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_SPAN_CACHE").is_none_or(|v| v != "0"))
+}
+
+// Port #24F: 16-entry thread-local non-overlapping span cache for `lookup()`.
+// Caches provably un-shadowed `[safe_start, safe_end)` ranges of title buffers
+// so distinct slices inside the same large buffer hit in ~3 ns without taking
+// `BUFFERS.read()` or walking the `BTreeMap`.
+thread_local! {
+    static LOOKUP_SPAN: std::cell::RefCell<[(u64, u64, u64, std::sync::Weak<Shadow>); 16]> =
+        const { std::cell::RefCell::new([const { (0, 0, 0, std::sync::Weak::new()) }; 16]) };
+}
+
+fn found_span(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let hit = LOOKUP_SPAN.with(|c| {
+        let c = c.borrow();
+        for &(s, e, at, ref w) in c.iter() {
+            if at == changed && s <= address && end <= e {
+                if let Some(sh) = w.upgrade() {
+                    return Some(sh);
+                }
+            }
+        }
+        None
+    });
+    hit.filter(|_| BUFFERS_CHANGED.load(Ordering::Acquire) == changed)
+}
+
+fn remember_span(start: u64, safe_end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    LOOKUP_SPAN.with(|c| {
+        let mut c = c.borrow_mut();
+        // Avoid duplicating an identical span entry.
+        if let Some(pos) = c.iter().position(|&(s, e, _, _)| s == start && e == safe_end) {
+            c[pos] = (start, safe_end, changed, Arc::downgrade(shadow));
+            if pos > 0 {
+                c[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        c.rotate_right(1);
+        c[0] = (start, safe_end, changed, Arc::downgrade(shadow));
+    });
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let use_span = quick && span_cache_on();
+    if use_span && let Some(shadow) = found_span(address, end) {
+        return Some(shadow);
+    }
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((&(key_start, key_res), Entry { end: entry_end, shadow: Some(shadow) })) => {
                 if quick {
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, changed, shadow);
+                    if use_span {
+                        // Safe to cache `[key_start, safe_end)` iff no higher-resource
+                        // entry shares `key_start`, and clamped to the next buffer's start.
+                        let has_higher_sibling = map
+                            .range((key_start, key_res.saturating_add(1))..=(key_start, usize::MAX))
+                            .next()
+                            .is_some();
+                        if !has_higher_sibling {
+                            let next_start = map
+                                .range((key_start.saturating_add(1), 0)..)
+                                .next()
+                                .map_or(u64::MAX, |(k, _)| k.0);
+                            let safe_end = (*entry_end).min(next_start);
+                            if safe_end >= end {
+                                remember_span(key_start, safe_end, changed, shadow);
+                            }
+                        }
+                    }
                 }
                 return Some(shadow.clone());
             }

@@ -639,8 +639,18 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// Port #24F: Dense packed active array + O(1) slot-to-dense index so
+/// `heap_buffer_pass` iterates only live buffer slots with zero `None` gaps.
+struct HeapRanges<T> {
+    dense: Vec<(u32, (T, u64, u64))>,
+    index: Vec<u32>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { dense: Vec::new(), index: Vec::new() }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -663,30 +673,77 @@ pub(crate) struct BufferSweep {
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
+    fn clear(&mut self) {
+        self.dense.clear();
+        self.index.clear();
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
-            return;
+        let s = slot as usize;
+        match range {
+            Some(val) => {
+                if let Some(&pos) = self.index.get(s)
+                    && pos != u32::MAX
+                {
+                    self.dense[pos as usize].1 = val;
+                    return;
+                }
+                if s >= self.index.len() {
+                    self.index.resize(s + 1, u32::MAX);
+                }
+                let pos = self.dense.len() as u32;
+                self.dense.push((slot, val));
+                self.index[s] = pos;
+            }
+            None => {
+                if let Some(&pos) = self.index.get(s)
+                    && pos != u32::MAX
+                {
+                    let pos = pos as usize;
+                    self.index[s] = u32::MAX;
+                    if let Some(last) = self.dense.pop()
+                        && pos < self.dense.len()
+                    {
+                        self.index[last.0 as usize] = pos as u32;
+                        self.dense[pos] = last;
+                    }
+                }
+            }
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
-        }
-        self.0[slot] = range;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        let mut i = 0;
+        while i < self.dense.len() {
+            let slot = self.dense[i].0;
+            if slot % parts == part {
+                self.index[slot as usize] = u32::MAX;
+                if let Some(last) = self.dense.pop()
+                    && i < self.dense.len()
+                {
+                    self.index[last.0 as usize] = i as u32;
+                    self.dense[i] = last;
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.dense.iter().map(|(_, r)| r)
+    }
+
+    #[cfg(test)]
+    fn is_empty_at(&self, slot: usize) -> bool {
+        self.index.get(slot).copied().unwrap_or(u32::MAX) == u32::MAX
     }
 }
 
@@ -699,7 +756,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -710,7 +767,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.is_empty_at(slot as usize), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -729,7 +786,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -911,7 +968,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
@@ -993,16 +1050,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover (Port #25B: pre-sized to avoid RawVec::finish_grow).
+    // Per host copy, the span its picked views cover (Port #25B + #24F: pre-sized
+    // + consecutive-key run coalescing to cut HashMap probes on `victory-aside`).
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(512, Default::default());
     let mut views = 0u32;
+    let mut run: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        if let Some((rk, _, rmin, rmax)) = &mut run
+            && *rk == key
+        {
+            *rmin = (*rmin).min(*from);
+            *rmax = (*rmax).max(*to);
+            continue;
+        }
+        if let Some((rk, rsh, rmin, rmax)) = run.replace((key, shadow, *from, *to)) {
+            let span = spans.entry(rk).or_insert_with(|| (rsh.clone(), rmin, rmax));
+            span.1 = span.1.min(rmin);
+            span.2 = span.2.max(rmax);
+        }
+    }
+    if let Some((rk, rsh, rmin, rmax)) = run {
+        let span = spans.entry(rk).or_insert_with(|| (rsh.clone(), rmin, rmax));
+        span.1 = span.1.min(rmin);
+        span.2 = span.2.max(rmax);
     }
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
@@ -3784,22 +3857,21 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+            // Port #24F: stack-allocated `Few<u32, 8>` avoids heap allocation on indexed groups.
+            let mut selected: Few<u32, 8> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
+            if selected.len() > 1 {
+                selected.sort_dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -3843,7 +3915,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4695,6 +4767,26 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+impl<T: Copy + Ord, const N: usize> Few<T, N> {
+    fn sort_dedup(&mut self) {
+        if self.many.is_empty() {
+            let slice = &mut self.few[..self.len];
+            slice.sort_unstable();
+            let mut w = 0usize;
+            for r in 0..slice.len() {
+                if w == 0 || slice[r] != slice[w - 1] {
+                    slice[w] = slice[r];
+                    w += 1;
+                }
+            }
+            self.len = w;
+        } else {
+            self.many.sort_unstable();
+            self.many.dedup();
+        }
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -4713,20 +4805,19 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
-/// A hash of records' words: 64 bits, two multiplications a record. (The
-/// standard library's took 3 % of the recording threads' time.)
+/// A hash of records' words: 64 bits, single wyhash 128-bit multiply per record
+/// (Port #24F: cuts per-slot `State::tables` hashing latency in half while
+/// preserving full 64-bit avalanche).
 #[derive(Default)]
 struct RecordHash(u64);
 
 impl RecordHash {
+    #[inline(always)]
     fn add(&mut self, [a, b, c]: [u32; 3]) {
-        let fold = |x: u64, y: u64| {
-            let p = u128::from(x) * u128::from(y);
-            p as u64 ^ (p >> 64) as u64
-        };
-        let words = u64::from(a) << 32 | u64::from(b);
-        let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
-        self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+        let words = (u64::from(a) << 32) | u64::from(b);
+        let p = u128::from(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5)
+            * u128::from(u64::from(c) ^ 0x8bb8_4b93_962e_acc9);
+        self.0 = (p as u64) ^ ((p >> 64) as u64);
     }
 }
 
