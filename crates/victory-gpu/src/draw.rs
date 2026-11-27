@@ -1093,6 +1093,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
+        self.host_vb_clean = false;
+        self.host_ib_clean = false;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1300,6 +1302,8 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_vb_clean = false;
+        self.host_ib_clean = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }

@@ -67,7 +67,6 @@ if ($Safe) {
     $settings.VICTORY_PORT_GUARD = '1'
     $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_HIGH_MB = '1024'
-    $settings.VICTORY_PORT_BAR_BUFFERS_MB = '512'
     $settings.VICTORY_COPY_BESIDE = '1'
     $settings.VICTORY_STORE_BESIDE = '1'
     $settings.VICTORY_WRITE_SITES = (Join-Path $env:LOCALAPPDATA 'victory\write-sites.txt')

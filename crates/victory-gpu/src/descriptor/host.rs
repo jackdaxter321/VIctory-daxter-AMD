@@ -3081,6 +3081,7 @@ impl HostHeap {
             let views = views.as_mut()?;
             if frame_scoped {
                 if views.frame != frame || views.evict_gen != evict_gen || views.made.len() >= (ListViews::SLOTS as usize / 2 - 64) {
+                    batch.flush();
                     views.frame = frame;
                     views.evict_gen = evict_gen;
                     views.recording = recording;
@@ -3089,6 +3090,7 @@ impl HostHeap {
                     views.recording = recording;
                 }
             } else if views.recording != recording {
+                batch.flush();
                 views.recording = recording;
                 views.made.clear();
             }

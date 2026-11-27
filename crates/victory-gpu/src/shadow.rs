@@ -541,11 +541,13 @@ fn bar_buffers_most() -> u64 {
         return live;
     }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // Port #8C reverted (default 0): dedicated buffers include shader-written UAVs
+    // that trigger catastrophic PCIe WC readback stalls (`snap_bar_mb=43 MB`, `back_ms=1335 ms`).
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_PORT_BAR_BUFFERS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(0)
             << 20
     })
 }
