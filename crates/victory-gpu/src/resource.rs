@@ -2447,6 +2447,7 @@ impl Drop for HostTexture {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
+        crate::descriptor::host::bump_evict_gen();
     }
 }
 

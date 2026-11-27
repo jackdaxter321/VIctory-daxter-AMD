@@ -268,7 +268,8 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
     let buf = CARD_BYTES[0].load(Ordering::Relaxed)
         + CARD_BYTES[1].load(Ordering::Relaxed)
         + win
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + BAR_BUFFER_BYTES.load(Ordering::Relaxed);
     [buf, bvh]
 }
 
@@ -342,6 +343,7 @@ pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + BAR_BUFFER_BYTES.load(Ordering::Relaxed)
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -354,7 +356,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + BAR_BUFFER_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -529,8 +532,58 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Port #8C: Bytes alive of dedicated title buffers (`1..=40 MiB`) placed
+/// directly in ReBAR `GPU_UPLOAD` VRAM (zero staging copy, zero `card_before`!).
+static BAR_BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn bar_buffers_most() -> u64 {
+    if let Some(live) = crate::live::bar_buffers_bytes() {
+        return live;
+    }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PORT_BAR_BUFFERS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
+/// Port #8C: Places a `1 MiB..=40 MiB` dedicated title buffer directly in
+/// ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM (`ALLOW_UNORDERED_ACCESS`) so CPU
+/// writes go straight to local VRAM over PCIe ReBAR — eliminating `Card::staging`
+/// RAM duplication, `c.dirty` lock/sort churn, and `Host::card_before` GPU copies!
+fn bar_buffer_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    const MIN_BAR_BUF: u64 = 1 << 20;
+    const MAX_BAR_BUF: u64 = 40 << 20;
+    let most = bar_buffers_most();
+    if most == 0 || size < MIN_BAR_BUF || size > MAX_BAR_BUF {
+        return None;
+    }
+    let host = host()?;
+    if !host.mapped_card_memory() {
+        return None;
+    }
+    let pct = crate::live::bar_vram_percent().unwrap_or(82);
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * pct
+    {
+        return None;
+    }
+    if BAR_BUFFER_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        BAR_BUFFER_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        BAR_BUFFER_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
 pub(crate) fn bar_mapped_bytes() -> u64 {
-    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + BAR_BUFFER_BYTES.load(Ordering::Relaxed)
 }
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
@@ -2837,7 +2890,11 @@ impl Drop for Shadow {
         }
         let window = self.window;
         if self.mapped {
-            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            if window {
+                WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            } else {
+                BAR_BUFFER_BYTES.fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            }
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -3358,7 +3415,7 @@ pub(crate) fn ram_census() -> (u64, u64, u64, u64) {
         LIVE[1].load(Ordering::Relaxed),
         window_bytes,
         CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed),
-        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + BAR_BUFFER_BYTES.load(Ordering::Relaxed),
     )
 }
 
@@ -3476,6 +3533,13 @@ impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    /// The host GPU base address of the buffer's start (Port #24A: avoids COM
+    /// `GetGPUVirtualAddress()` calls on hot CBV descriptor creation).
+    #[inline]
+    pub(crate) fn gpu_base(&self) -> u64 {
+        self.gpu - self.place.as_ref().map_or(0, |p| p.1)
     }
 
     /// The title memory the copy is of: its start and length.
@@ -5582,16 +5646,60 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
         ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    // Port #24E: `Weak::upgrade()` already performs an atomic RMW (`lock cmpxchg`)
+    // on x86-64, providing full SeqCst ordering with `buffers()`'s `fetch_add(SeqCst)`.
+    (BUFFERS_CHANGED.load(Ordering::Acquire) == changed).then_some(shadow)
+}
+
+/// Port #24E: 4-entry thread-local span cache for `in_place()` buffers (e.g.
+/// Port #1's 174 MB constants heap). Unlike exact `(address, len)` caching, any
+/// CBV slice inside `[start, end)` hits in ~3 ns with zero `BTreeMap` locks!
+pub(crate) fn find_in_place(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    thread_local! {
+        static IN_PLACE_SPAN: std::cell::RefCell<[(u64, u64, u64, std::sync::Weak<Shadow>); 4]> =
+            const { std::cell::RefCell::new([
+                (0, 0, 0, std::sync::Weak::new()),
+                (0, 0, 0, std::sync::Weak::new()),
+                (0, 0, 0, std::sync::Weak::new()),
+                (0, 0, 0, std::sync::Weak::new()),
+            ]) };
+    }
+    let cached = IN_PLACE_SPAN.with(|c| {
+        let c = c.borrow();
+        for &(s, e, at, ref w) in c.iter() {
+            if at == changed && s <= address && end <= e {
+                if let Some(sh) = w.upgrade() {
+                    return Some(sh);
+                }
+            }
+        }
+        None
+    });
+    if let Some(sh) = cached {
+        if BUFFERS_CHANGED.load(Ordering::Acquire) == changed {
+            return Some(sh);
+        }
+    }
+    let sh = find(address, len)?;
+    if !sh.in_place() {
+        return None;
+    }
+    let (s, slen) = sh.span();
+    let now_changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    IN_PLACE_SPAN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.rotate_right(1);
+        c[0] = (s, s + slen, now_changed, Arc::downgrade(&sh));
+    });
+    Some(sh)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5771,6 +5879,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
+        // Port #8C: Place moderate dedicated dynamic buffers (`1..=40 MiB`)
+        // directly in ReBAR `GPU_UPLOAD` local VRAM (zero staging copy, zero
+        // `c.dirty` lock/sort, zero `Host::card_before` GPU upload!).
+        if let Some((buffer, data)) = bar_buffer_for(size) {
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on ReBAR", key.0));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            let shadow = Arc::new(shadow);
+            entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;

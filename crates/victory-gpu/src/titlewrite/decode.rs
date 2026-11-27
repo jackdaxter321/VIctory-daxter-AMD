@@ -443,7 +443,7 @@ impl Store {
         self.len >= 5
             && match self.op {
                 Op::Alu { alu: Alu::Or, .. } => code[at] == 0x80,
-                Op::Put(_) => matches!(code[0], 0xc4 | 0xc5) && self.size >= 16 || matches!(code[at], 0x89 | 0xc7),
+                Op::Put(_) => matches!(code[0], 0xc4 | 0xc5) && self.size >= 16 || matches!(code[at], 0x89 | 0xc7 | 0xc6),
                 _ => false,
             }
     }

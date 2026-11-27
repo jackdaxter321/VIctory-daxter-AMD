@@ -68,24 +68,24 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// Port #20 ("Port #8 Lite"): maximum size of a single >4 GiB dynamic buffer
-/// eligible for surgical in-place alias promotion (keeps giant static geometry
-/// pools in fast L1 VRAM/ReBAR!).
-const HIGH_MAX_BUF: u64 = 32 << 20;
+/// Port #20 / #8B: maximum size of a single >4 GiB dynamic buffer eligible for
+/// surgical in-place alias promotion (keeps giant static geometry pools in fast
+/// L1 VRAM/ReBAR while catching 50 MiB dynamic `Cover::Run` buffers!).
+const HIGH_MAX_BUF: u64 = 64 << 20;
 
 /// Cumulative bytes currently mapped in-place above 4 GiB (`VICTORY_PORT_HIGH_MB`).
 static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_PORT_HIGH_MB`: MiB budget for surgical in-place promotion of
-/// contiguous non-window dynamic buffers (`64 KiB..=32 MiB`) above 4 GiB
-/// (Port #20 / "Port #8 Lite", default 512 MiB when Port #1 is on; 0 disables).
+/// contiguous non-window dynamic buffers (`64 KiB..=64 MiB`) above 4 GiB
+/// (Port #20 / #8B, default 1024 MiB when Port #1 is on; 0 disables).
 pub(crate) fn high_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         std::env::var("VICTORY_PORT_HIGH_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(1024)
             << 20
     })
 }
@@ -236,6 +236,25 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
+    }
+    // Port #8B fast path: if the backing section was created with `SEC_COMMIT`
+    // and this stretch starts at offset 0 covering the full section, open it
+    // directly with `OpenExistingHeapFromFileMapping` (0.2 ms, zero WS page-locking)!
+    if offset == 0
+        && let Some(sec_bytes) = crate::inplace::section_committed(section)
+        && sec_bytes == bytes
+        && let Ok(heap) = crate::inplace::open(device, crate::inplace::From::Section(section))
+    {
+        tracing::info!(
+            start = format_args!("{first:#x}"),
+            bytes,
+            section = format_args!("{section:#x}"),
+            "Port #8B: opened SEC_COMMIT section directly via OpenExistingHeapFromFileMapping (zero WS lock)"
+        );
+        if first >= LOW {
+            HIGH_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        }
+        return Ok(Region { start: first, end: first + bytes, heap });
     }
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.

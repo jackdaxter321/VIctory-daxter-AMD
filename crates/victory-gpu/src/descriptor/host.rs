@@ -3054,22 +3054,41 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
-    /// Makes slot `index` (a dynamic one) the view the record `words` names,
-    /// from this thread's descriptor of it if the recording `recording` has
-    /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// Port #24C: Stack-batched version of [`HostHeap::make_listed`]. Queues
+    /// descriptor copies into `batch` so a whole fresh table copies in ONE
+    /// `ID3D12Device::CopyDescriptors` call instead of `2 * n` `CopyDescriptorsSimple(1)`
+    /// calls. Also keeps `ListViews` alive across all lists within the same frame
+    /// (resetting per-recording `ready` state cleanly) so `make_twinned` isn't
+    /// repeated 50–100× per frame!
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: &mut DescriptorCopyBatch,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
+        let frame = crate::frame::current();
+        let evict_gen = EVICT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let frame_scoped = frame_views_on();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            if frame_scoped {
+                if views.frame != frame || views.evict_gen != evict_gen || views.made.len() >= (ListViews::SLOTS as usize / 2 - 64) {
+                    views.frame = frame;
+                    views.evict_gen = evict_gen;
+                    views.recording = recording;
+                    views.made.clear();
+                } else {
+                    views.recording = recording;
+                }
+            } else if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
             }
@@ -3090,24 +3109,56 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(
+                    words,
+                    ListView {
+                        view,
+                        at,
+                        twin,
+                        stride_word,
+                        kept,
+                        listed,
+                        ready_recording: recording,
+                    },
+                );
             }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            let (at, twin, stride_word, listed) = {
+                let made = views.made.get_mut(&words)?;
+                if made.ready_recording != recording {
+                    made.listed.ready = (0, 0, false);
+                    made.ready_recording = recording;
+                }
+                self.keep_ref(index, made.kept.as_ref());
+                (made.at, made.twin, made.stride_word, made.listed)
+            };
+            batch.push(self.cpu(index), views.slot(at));
+            if twin && twins {
+                batch.push(self.cpu(self.raw + index), views.slot(at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            self.write_stride(index, stride_word);
+            Some(listed)
         })
+    }
+
+    /// Makes slot `index` (a dynamic one) the view the record `words` names,
+    /// from this thread's descriptor of it if the recording `recording` has
+    /// made one, else as [`HostHeap::make_at`] does, and keeps that
+    /// ([`ListViews`]). What is known of the record in this recording;
+    /// `None` (the slot is not made): not a view kept so.
+    #[allow(dead_code)]
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        let mut batch = DescriptorCopyBatch::new();
+        let res = self.make_listed_batched(recording, words, index, &mut batch);
+        batch.flush();
+        res
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
+    #[allow(dead_code)]
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
@@ -3128,12 +3179,35 @@ impl HostHeap {
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep_ref(index, None);
+    }
+
+    /// Whether slot `index` (main or raw-twin) is a dynamic slot exclusively
+    /// owned by an open, unsubmitted `HostList` (Port #24A: safe to write
+    /// descriptors directly into the shader-visible heap without staging +
+    /// `CopyDescriptorsSimple`). Title slots and title-slot raw twins ALWAYS
+    /// use staged copies so concurrent in-flight GPU shaders never tear.
+    #[inline]
+    fn is_direct_dynamic(&self, index: u32) -> bool {
+        if !direct_dynamic_on() {
+            return false;
+        }
+        if self.raw != 0 && index >= self.raw {
+            index - self.raw >= self.count
+        } else {
+            index >= self.count
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        if index >= self.twins.len() as u32 {
+            return None;
+        }
+        if self.is_direct_dynamic(index) {
+            return Some(self.cpu(self.raw + index));
+        }
+        Some(staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
@@ -3175,7 +3249,26 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            crate::host::retire_resource_batched(old);
+        }
+    }
+
+    /// Port #24B: Zero-clone variant of [`HostHeap::keep`] that compares raw
+    /// COM pointers before calling `ID3D12Resource::clone()` (`AddRef()`).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            crate::host::retire_resource_batched(old);
         }
     }
 
@@ -3405,21 +3498,25 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
-    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
-    /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
-    /// (title memory in place) with nothing copied: its raw twin a raw view
-    /// of those bytes, which translated shaders read; the slot itself a
-    /// constant buffer view of them where that can be (on 256 bytes), else a
-    /// null one. Whether the twin was made (`false`: the caller copies the
-    /// bytes as before).
-    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+    /// Renderer port 5 (`crate::port_cbv`) + Port #24A: makes slot `index` (a
+    /// dynamic one) show the constant buffer of `size` bytes at `gpu` of
+    /// `buffer` (title memory in place) with nothing copied, using pre-cached
+    /// `base` & `width` from `Shadow` (zero `GetGPUVirtualAddress`/`GetDesc`
+    /// COM calls) and direct heap writes for dynamic slots!
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base: u64,
+        width: u64,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
         let Some(host) = host() else { return false };
         let Some(twin) = self.twin(index) else { return false };
-        // SAFETY: a live buffer.
-        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
             return false;
         };
@@ -3454,25 +3551,34 @@ impl HostHeap {
         }
         self.twin_made(index, true);
         self.write_stride(index, 0);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
-    /// a slot of this thread's in a heap the card does not see
-    /// ([`staged`]), or the slot itself.
+    /// directly in the heap for exclusively owned dynamic slots (Port #24A),
+    /// or a thread-local staging slot ([`staged`]) for live title slots.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if self.is_direct_dynamic(index) {
+            return self.cpu(index);
+        }
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
-    /// `index`.
+    /// `index`. No-op for direct dynamic slots (already written in place).
     fn put(&self, index: u32) {
+        if self.is_direct_dynamic(index) {
+            return;
+        }
         self.copy_to(index, 0);
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
     fn put_twin(&self, index: u32) {
+        if self.is_direct_dynamic(index) {
+            return;
+        }
         if self.twin(index).is_some() {
             self.copy_to(self.raw + index, 1);
         }
@@ -6424,20 +6530,92 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// Recording ID that last populated `listed.ready` (Port #24C).
+    ready_recording: u64,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
+/// Port #24C: Bumped whenever a host texture copy is evicted/released so
+/// frame-scoped `ListViews` immediately drops stale texture descriptors.
+static EVICT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn bump_evict_gen() {
+    EVICT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn direct_dynamic_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_DIRECT_DYNAMIC").is_none_or(|v| v != "0"))
+}
+
+fn frame_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_FRAME_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// Port #24C: Stack-allocated batch of 1-descriptor copies flushed in ONE
+/// `ID3D12Device::CopyDescriptors` call per fresh table instead of `2 * n`
+/// separate `CopyDescriptorsSimple(1)` calls.
+pub(crate) struct DescriptorCopyBatch {
+    dst: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    src: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    len: usize,
+}
+
+impl DescriptorCopyBatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            dst: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64],
+            src: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len == self.dst.len() {
+            self.flush();
+        }
+        self.dst[self.len] = dst;
+        self.src[self.len] = src;
+        self.len += 1;
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let n = self.len;
+        self.len = 0;
+        let Some(host) = host() else { return };
+        // SAFETY: `dst[..n]` are slots of our host shader-visible heap and
+        // `src[..n]` are slots of this thread's non-shader-visible `ListViews` heap.
+        // Passing `None` for range sizes tells D3D12 each range has size 1.
+        unsafe {
+            host.device.CopyDescriptors(
+                n as u32,
+                self.dst.as_ptr(),
+                None,
+                n as u32,
+                self.src.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+}
+
+impl Drop for DescriptorCopyBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// The descriptors a thread made for a frame/recording, by the record
 /// they were made from, in a heap the card does not see.
-///
-/// The title's culling and lighting dispatches each bind a table of their own
-/// that differs in one constant buffer, and the same thirty views beside it:
-/// each was found, checked, made and brought up to date anew for every
-/// dispatch, some 2,500 indirect dispatches in the one recording job the
-/// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
-/// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor.
 struct ListViews {
     recording: u64,
+    frame: u64,
+    evict_gen: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6461,7 +6639,15 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                frame: u64::MAX,
+                evict_gen: u64::MAX,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+            })
         }
     }
 

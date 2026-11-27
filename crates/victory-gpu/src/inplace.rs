@@ -319,6 +319,16 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     v.sections.push((section, bytes, committed));
 }
 
+/// Port #8B: Returns `Some(bytes)` if `section` was created with `SEC_COMMIT`
+/// (eligible for fast zero-locking `OpenExistingHeapFromFileMapping`).
+pub(crate) fn section_committed(section: usize) -> Option<u64> {
+    views()
+        .sections
+        .iter()
+        .find(|s| s.0 == section && s.2)
+        .map(|s| s.1)
+}
+
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {

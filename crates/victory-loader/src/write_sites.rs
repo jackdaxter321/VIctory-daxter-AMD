@@ -181,9 +181,47 @@ fn move_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     Some((len, out))
 }
 
+/// Port #9: [`stub`] for `mov byte [m], imm8` (`0xC6 /0`, `len >= 5`).
+/// Preserves ALL CPU flags using `movzx ecx, byte [m]` + `lea ecx, [rcx - imm8]` + `jecxz`.
+fn byte_imm_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+    let mut at_op = 0;
+    let mut rex = 0u8;
+    if code.first()? & 0xf0 == 0x40 {
+        rex = code[0];
+        at_op = 1;
+    }
+    let (&op, &modrm) = (code.get(at_op)?, code.get(at_op + 1)?);
+    if op != 0xc6 || (modrm >> 3) & 7 != 0 {
+        return None;
+    }
+    let rest = address(code.get(at_op + 2..)?, modrm, rex & 1 != 0)?;
+    let end = at_op + 2 + rest;
+    let imm = *code.get(end)?;
+    let len = end + 1;
+    if len < 5 {
+        return None;
+    }
+    let mut out = vec![0x51]; // push rcx
+    // movzx ecx, byte [m] (only REX.X and REX.B apply to the memory operand)
+    if rex & 0x03 != 0 {
+        out.push(0x40 | (rex & 0x03));
+    }
+    out.extend([0x0f, 0xb6, (modrm & 0xc7) | (1 << 3)]);
+    out.extend(&code[at_op + 2..end]);
+    // lea ecx, [rcx + (-imm as i32)]: ecx == 0 iff [m] == imm; touches ZERO flags!
+    let neg = -(i32::from(imm));
+    out.extend([0x8d, 0x89]);
+    out.extend(neg.to_le_bytes());
+    write_or_not(&mut out, stub, code, at, len, false)?;
+    Some((len, out))
+}
+
 /// The code at `stub` for the instruction at `at` (`code` from there).
 fn stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
-    vector_stub(code, at, stub).or_else(|| move_stub(code, at, stub)).or_else(|| or_stub(code, at, stub))
+    vector_stub(code, at, stub)
+        .or_else(|| move_stub(code, at, stub))
+        .or_else(|| byte_imm_stub(code, at, stub))
+        .or_else(|| or_stub(code, at, stub))
 }
 
 /// [`stub`] for the `or` of a byte with a constant.
@@ -472,6 +510,33 @@ mod tests {
             let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(place);
             f(data);
             assert_eq!(data.add(0x31).read(), 0x83);
+        }
+    }
+
+    /// Port #9: `mov byte [m], imm8` skips write when equal (surviving PAGE_READONLY)
+    /// and writes when different.
+    #[test]
+    fn byte_imm_move_skips_unchanged_and_writes_changed() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        // mov r9, rcx ; mov byte ptr [r9+0x120], 0x42 (41 c6 81 20 01 00 00 42) ; ret
+        let code = [0x49, 0x89, 0xc9, 0x41, 0xc6, 0x81, 0x20, 0x01, 0x00, 0x00, 0x42, 0xc3];
+        // SAFETY: fresh executable code & data pages.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+            assert_eq!(apply("b.dll", place, 0x10000, "b.dll 3"), 1);
+            let data = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(place);
+            // Case 1: different value -> writes 0x42
+            data.add(0x120).write(0x00);
+            f(data);
+            assert_eq!(data.add(0x120).read(), 0x42);
+            // Case 2: already 0x42 on a PAGE_READONLY page -> no fault, stays 0x42!
+            let mut old = 0;
+            VirtualProtect(data.cast(), 4096, PAGE_READONLY, &mut old);
+            f(data);
+            assert_eq!(data.add(0x120).read(), 0x42);
+            VirtualProtect(data.cast(), 4096, PAGE_READWRITE, &mut old);
         }
     }
 }

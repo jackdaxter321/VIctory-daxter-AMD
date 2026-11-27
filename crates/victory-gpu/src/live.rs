@@ -41,6 +41,7 @@ static ASK_EXACT: AtomicU64 = AtomicU64::new(UNSET);
 static RELAY_KEEP_SNAPS: AtomicU64 = AtomicU64::new(UNSET);
 static READ_ORACLE: AtomicU64 = AtomicU64::new(UNSET);
 static SLOT_RECLAIM: AtomicU64 = AtomicU64::new(UNSET);
+static BAR_BUFFERS_MB: AtomicU64 = AtomicU64::new(UNSET);
 
 /// One-shot trigger requested via `zero_trim_now=1`, consumed by `xmem`.
 static ZERO_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -177,6 +178,10 @@ pub(crate) fn slot_reclaim() -> Option<bool> {
     opt(&SLOT_RECLAIM).map(|v| v != 0)
 }
 
+pub(crate) fn bar_buffers_bytes() -> Option<u64> {
+    opt(&BAR_BUFFERS_MB).map(|v| v << 20)
+}
+
 /// Called by `victory-hle::modules::xmem` whenever zero-page trimming finishes.
 pub fn note_zero_trimmed(total_bytes: u64) {
     ZERO_TRIMMED_BYTES.store(total_bytes, Ordering::Relaxed);
@@ -276,6 +281,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     let mut r_keep = UNSET;
     let mut r_oracle = UNSET;
     let mut s_reclaim = UNSET;
+    let mut b_bufs = UNSET;
     let mut reclaim = false;
     let mut zero_trim = false;
 
@@ -315,6 +321,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
             "relay_keep_snaps" => r_keep = val,
             "read_oracle" => r_oracle = val,
             "slot_reclaim" => s_reclaim = val,
+            "bar_buffers_mb" => b_bufs = val,
             "reclaim_now" if val != 0 => reclaim = true,
             "zero_trim_now" if val != 0 => zero_trim = true,
             _ => {}
@@ -344,6 +351,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     RELAY_KEEP_SNAPS.store(r_keep, Ordering::Relaxed);
     READ_ORACLE.store(r_oracle, Ordering::Relaxed);
     SLOT_RECLAIM.store(s_reclaim, Ordering::Relaxed);
+    BAR_BUFFERS_MB.store(b_bufs, Ordering::Relaxed);
     TUNE_REVISION.fetch_add(1, Ordering::Relaxed);
     (reclaim, zero_trim)
 }

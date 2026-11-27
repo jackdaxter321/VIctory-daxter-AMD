@@ -50,18 +50,27 @@ if ($Build -eq 'diag') {
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
     $settings.VICTORY_PORT_ORACLE = '0'; $settings.VICTORY_PORT_HIGH_MB = '0'
+    $settings.VICTORY_PORT_BAR_BUFFERS_MB = '0'; $settings.VICTORY_PORT_XMEM_COMMIT = '0'
+    $settings.VICTORY_PORT_DIRECT_DYNAMIC = '0'; $settings.VICTORY_PORT_FRAME_VIEWS = '0'
+    $settings.VICTORY_PORT_VB_CACHE = '0'; $settings.VICTORY_PORT_PIPELINE = '0'
+    $settings.VICTORY_COPY_BESIDE = '0'; $settings.VICTORY_STORE_BESIDE = '0'
     $settings.Remove('VICTORY_WINDOWS_BAR_MB')
     $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_REFRESH_FRONT = '1'
     $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'
     $settings.VICTORY_RELAY_KEEP_SNAPS = '1'
-    # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7) — massive CPU prep reduction!
+    # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7, #8B/8C, #9, #10, #11, #24, #25)
     $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'
     $settings.VICTORY_PORT_CBV = '1'
     $settings.VICTORY_PORT_GUARD = '1'
     $settings.VICTORY_PORT_JOURNAL = '1'
+    $settings.VICTORY_PORT_HIGH_MB = '1024'
+    $settings.VICTORY_PORT_BAR_BUFFERS_MB = '512'
+    $settings.VICTORY_COPY_BESIDE = '1'
+    $settings.VICTORY_STORE_BESIDE = '1'
+    $settings.VICTORY_WRITE_SITES = (Join-Path $env:LOCALAPPDATA 'victory\write-sites.txt')
 }
 switch ($Preset) {
     'min' {

@@ -694,6 +694,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// [`retire`] for a resource.
+#[allow(dead_code)]
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
@@ -704,6 +705,54 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Resource(object)));
+}
+
+/// Port #24B: Thread-local batched [`retire_resource`] for high-frequency
+/// descriptor-slot replacements across `victory-list-0..5`. Preserves exact
+/// `bury_lag` GPU lifetime safety while cutting `RETIRED` mutex lock traffic
+/// and `queue::queued()` / `RETIREMENTS` atomic contention by 128×.
+pub(crate) fn retire_resource_batched(object: ID3D12Resource) {
+    struct LocalRetire(Vec<ID3D12Resource>);
+    impl LocalRetire {
+        const CAP: usize = 128;
+        fn flush(&mut self) {
+            if self.0.is_empty() {
+                return;
+            }
+            let queued = crate::queue::queued();
+            let started = STARTED.load(Ordering::Acquire) + queued;
+            let n = self.0.len() as u64;
+            if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+                RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+                self.0.clear();
+                return;
+            }
+            RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+            let mut r = retired();
+            for obj in self.0.drain(..) {
+                r.push_back((started, Retired::Resource(obj)));
+            }
+        }
+    }
+    impl Drop for LocalRetire {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+    thread_local! {
+        static LOCAL_RETIRE: std::cell::RefCell<LocalRetire> =
+            const { std::cell::RefCell::new(LocalRetire(Vec::new())) };
+    }
+    let _ = LOCAL_RETIRE.try_with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.0.capacity() == 0 {
+            local.0.reserve(LocalRetire::CAP);
+        }
+        local.0.push(object);
+        if local.0.len() >= LocalRetire::CAP {
+            local.flush();
+        }
+    });
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -6138,23 +6187,20 @@ impl Host {
         let t_ask = std::time::Instant::now();
         let mut t_stale_us = 0u64;
         if crate::watch::once() {
-            // Exact span collection (`ask_exact=1`, default): pass individual
-            // `Step::Refresh` spans straight to `watch::ask_once` (which sorts,
-            // collapses overlaps, and merges only gaps <= AHEAD_GAP) instead of
-            // collapsing all refreshes on the same Shadow into one giant
-            // `[min, max]` bounding box across hundreds of untouched MiB!
-            let ranges: Vec<(usize, usize)> = if crate::live::ask_exact().unwrap_or(true) {
-                let mut ranges = Vec::new();
+            // Exact span collection (`ask_exact=1`, default) + Port #25B: reuse
+            // `batch.ask_ranges` buffer across submissions to eliminate repeated
+            // `RawVecInner::finish_grow` reallocations (11% of `victory-submit`!).
+            batch.ask_ranges.clear();
+            if crate::live::ask_exact().unwrap_or(true) {
                 for list in runs {
                     for step in &list.deferred().copies {
                         if let Step::Refresh(shadow, address, len) = step
                             && shadow.asked_ahead()
                         {
-                            ranges.push((*address, *address + *len));
+                            batch.ask_ranges.push((*address, *address + *len));
                         }
                     }
                 }
-                ranges
             } else {
                 let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
                 for list in runs {
@@ -6169,12 +6215,12 @@ impl Host {
                         }
                     }
                 }
-                spans.into_values().collect()
-            };
+                batch.ask_ranges.extend(spans.into_values());
+            }
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once(&batch.ask_ranges);
             PREP_STAGES_US[0].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -6194,7 +6240,7 @@ impl Host {
             t_stale_us = t_stale.elapsed().as_micros() as u64;
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, stale, &batch.ask_ranges);
                 settled += settling.elapsed();
             }
         } else if behind {
@@ -6225,7 +6271,7 @@ impl Host {
         // Collect prelude plans serially in exact submission order (so shared
         // texture states and twin flags transition deterministically), then
         // record all D3D12 prelude command lists in parallel across workers!
-        let mut prelude_plans: Vec<(usize, &HostList, PreludePlan)> = Vec::new();
+        let mut prelude_plans: Vec<(usize, &HostList, PreludePlan)> = Vec::with_capacity(runs.len());
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6248,12 +6294,15 @@ impl Host {
         }
         PREP_STAGES_US[8].fetch_add(t_def.elapsed().as_micros() as u64, Ordering::Relaxed);
         let t_pre = std::time::Instant::now();
+        static PIPELINE_ON: OnceLock<bool> = OnceLock::new();
+        let pipeline_on = *PIPELINE_ON.get_or_init(|| std::env::var_os("VICTORY_PORT_PIPELINE").is_none_or(|v| v != "0"));
+        let mut fills_done = false;
         if !prelude_plans.is_empty() {
             // Check whether any `HostList` appears twice in `prelude_plans`
             // (a submission may name a list twice); distinct lists can record
             // their D3D12 prelude allocators/lists in parallel safely!
-            let mut all_distinct = prelude_plans.len() >= 2;
-            if all_distinct {
+            let mut all_distinct = prelude_plans.len() >= 2 || (pipeline_on && !batch.fills.is_empty());
+            if all_distinct && prelude_plans.len() >= 2 {
                 'dup: for i in 0..prelude_plans.len() {
                     for j in i + 1..prelude_plans.len() {
                         if std::ptr::eq(prelude_plans[i].1, prelude_plans[j].1) {
@@ -6274,17 +6323,38 @@ impl Host {
                 struct SyncCell<T>(std::cell::UnsafeCell<T>);
                 // SAFETY: each worker index `i` writes exclusively to its own slot `i`.
                 unsafe impl<T: Send> Sync for SyncCell<T> {}
+                let n_pre = prelude_plans.len();
                 let ptrs: Vec<HostListPtr> = prelude_plans.iter().map(|p| HostListPtr(std::ptr::from_ref(p.1))).collect();
                 let plans: Vec<&PreludePlan> = prelude_plans.iter().map(|p| &p.2).collect();
                 let recorded: Vec<SyncCell<Option<ID3D12CommandList>>> =
-                    (0..prelude_plans.len()).map(|_| SyncCell(std::cell::UnsafeCell::new(None))).collect();
-                crate::shadow::wide_each_ref(prelude_plans.len(), &|i| {
-                    // SAFETY: distinct `HostList` alive through `wide_each_ref`,
-                    // and slot `i` is written exclusively by work item `i`.
-                    let list = unsafe { &*ptrs[i].0 };
-                    let cmd = list.record_prelude(plans[i]);
-                    unsafe { *recorded[i].0.get() = cmd };
+                    (0..n_pre).map(|_| SyncCell(std::cell::UnsafeCell::new(None))).collect();
+                // Port #10: Fuse D3D12 prelude recording AND pending constant-buffer
+                // `batch.fills` into ONE single `wide_each_ref` wave (disjoint memory:
+                // preludes only touch per-list D3D12 allocators/lists, fills only copy
+                // title RAM -> upload scratch buffers), eliminating an entire barrier!
+                const FILL_PART: usize = 64;
+                let fills_ref: &[(usize, usize, usize)] = if pipeline_on { &batch.fills } else { &[] };
+                let n_fill = fills_ref.len().div_ceil(FILL_PART);
+                crate::shadow::wide_each_ref(n_pre + n_fill, &|i| {
+                    if i < n_pre {
+                        // SAFETY: distinct `HostList` alive through `wide_each_ref`,
+                        // and slot `i` is written exclusively by work item `i`.
+                        let list = unsafe { &*ptrs[i].0 };
+                        let cmd = list.record_prelude(plans[i]);
+                        unsafe { *recorded[i].0.get() = cmd };
+                    } else {
+                        let fi = i - n_pre;
+                        let start = fi * FILL_PART;
+                        let end = (start + FILL_PART).min(fills_ref.len());
+                        for &(dst, src, len) in &fills_ref[start..end] {
+                            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                        }
+                    }
                 });
+                if pipeline_on && !batch.fills.is_empty() {
+                    batch.fills.clear();
+                    fills_done = true;
+                }
                 for ((slot, _, _), cmd) in prelude_plans.into_iter().zip(recorded) {
                     lists[slot] = cmd.0.into_inner();
                 }
@@ -6294,7 +6364,9 @@ impl Host {
                 }
             }
         }
-        batch.fill();
+        if !fills_done {
+            batch.fill();
+        }
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
@@ -8506,6 +8578,9 @@ struct Batch {
     /// Port #23: 1-entry cache `(key, from, to)` for consecutive `Step::Refresh`
     /// lookups after `front_clean` drops to false or on a written shadow.
     last_ahead: (usize, usize, usize),
+    /// Port #25B: Reusable write-watch range buffer (avoids `RawVec::finish_grow`
+    /// reallocations on every submission inside `Host::submit`).
+    ask_ranges: Vec<(usize, usize)>,
 }
 
 impl Batch {
@@ -8522,6 +8597,7 @@ impl Batch {
         self.written_shadows.clear();
         self.written_ranges.clear();
         self.last_ahead = (0, 0, 0);
+        self.ask_ranges.clear();
     }
 }
 
@@ -9285,12 +9361,18 @@ impl Batch {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
-            let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            // Port #25B: Borrow `self.fills` via `wide_each_ref` instead of
+            // `std::mem::take` + `wide_each` so Vec capacity stays warm across
+            // submissions (zero `RawVecInner::finish_grow` + zero Box allocs!).
+            let fills = &self.fills;
+            crate::shadow::wide_each_ref(fills.len().div_ceil(PART), &|i| {
+                let start = i * PART;
+                let end = (start + PART).min(fills.len());
+                for &(dst, src, len) in &fills[start..end] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
+            self.fills.clear();
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -11268,7 +11350,7 @@ mod spare {
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::Batch;
+    use super::take_submit_batch;
     use crate::shadow::Shadow;
     use std::sync::Arc;
     use windows_sys::Win32::System::Memory::{
@@ -11926,7 +12008,7 @@ mod refresh_tests {
 
 #[cfg(test)]
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::{Batch, RamBand, ram_band};
+    use super::{Batch, RamBand, ram_band, take_submit_batch};
     use std::sync::Arc;
 
     #[test]

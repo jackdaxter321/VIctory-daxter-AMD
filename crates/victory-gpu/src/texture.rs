@@ -709,6 +709,83 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            // SAFETY: runtime AVX2 detection passed.
+            return unsafe { digest_avx2(bytes) };
+        }
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    const K0: i64 = 0xa076_1d64_78bd_642fu64 as i64;
+    const K1: i64 = 0xe703_7ed1_a0b4_28dbu64 as i64;
+    const K2: i64 = 0x8ebc_6af0_9c88_c6e3u64 as i64;
+    const K3: i64 = 0x5899_65cc_7537_4cc3u64 as i64;
+    const M0: i64 = 0x9e37_79b9_7f4a_7c15u64 as i64;
+    const M1: i64 = 0xbf58_476d_1ce4_e5b9u64 as i64;
+
+    let mut acc0 = _mm256_set_epi64x(K3, K2, K1, K0);
+    let mut acc1 = _mm256_set_epi64x(K0 ^ M0, K1 ^ M1, K2 ^ M0, K3 ^ M1);
+    let mul0 = _mm256_set1_epi64x(M0);
+    let mul1 = _mm256_set1_epi64x(M1);
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 64 {
+        // SAFETY: `rem >= 64`, unaligned AVX2 loads.
+        let v0 = unsafe { _mm256_loadu_si256(ptr.cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast()) };
+        // Mix 64 bytes per iteration with 32x32->64 unsigned widens + cross-lane xors.
+        let x0 = _mm256_xor_si256(acc0, v0);
+        let x1 = _mm256_xor_si256(acc1, v1);
+        let p0 = _mm256_mul_epu32(x0, mul0);
+        let p1 = _mm256_mul_epu32(_mm256_srli_epi64(x0, 32), mul1);
+        let q0 = _mm256_mul_epu32(x1, mul1);
+        let q1 = _mm256_mul_epu32(_mm256_srli_epi64(x1, 32), mul0);
+        acc0 = _mm256_add_epi64(_mm256_xor_si256(p0, p1), v1);
+        acc1 = _mm256_add_epi64(_mm256_xor_si256(q0, q1), v0);
+        // SAFETY: `rem >= 64`.
+        ptr = unsafe { ptr.add(64) };
+        rem -= 64;
+    }
+    if rem > 0 {
+        let mut tail = [0u8; 64];
+        // SAFETY: `rem < 64`, valid tail slice.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem) };
+        let v0 = unsafe { _mm256_loadu_si256(tail.as_ptr().cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(tail.as_ptr().add(32).cast()) };
+        let x0 = _mm256_xor_si256(acc0, v0);
+        let x1 = _mm256_xor_si256(acc1, v1);
+        acc0 = _mm256_add_epi64(_mm256_mul_epu32(x0, mul0), _mm256_mul_epu32(_mm256_srli_epi64(x0, 32), mul1));
+        acc1 = _mm256_add_epi64(_mm256_mul_epu32(x1, mul1), _mm256_mul_epu32(_mm256_srli_epi64(x1, 32), mul0));
+    }
+    let mut a = [0u64; 4];
+    let mut b = [0u64; 4];
+    // SAFETY: 32-byte aligned/unaligned store to `[u64; 4]`.
+    unsafe {
+        _mm256_storeu_si256(a.as_mut_ptr().cast(), acc0);
+        _mm256_storeu_si256(b.as_mut_ptr().cast(), acc1);
+    }
+    let fold = |x: u64, y: u64| {
+        let p = u128::from(x) * u128::from(y);
+        p as u64 ^ (p >> 64) as u64
+    };
+    let len = bytes.len() as u64;
+    let lo = fold(a[0] ^ b[1] ^ 0xa076_1d64_78bd_642f, a[2] ^ b[3] ^ len)
+        ^ fold(a[1] ^ 0xe703_7ed1_a0b4_28db, b[0] ^ 0x8ebc_6af0_9c88_c6e3);
+    let hi = fold(a[3].rotate_left(31) ^ b[2] ^ 0x5899_65cc_7537_4cc3, a[0] ^ len ^ 0x1d8e_4e27_c47d_124f)
+        ^ fold(b[3].rotate_left(27) ^ a[1], b[1] ^ 0xeb44_acca_b455_d165);
+    Digest(u128::from(lo) << 64 | u128::from(hi))
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -755,6 +832,27 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 /// See [`digest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(pub(crate) u128);
+
+#[cfg(test)]
+mod digest_avx2_tests {
+    use super::*;
+
+    #[test]
+    fn digest_detects_single_bit_flips_across_all_lengths() {
+        for len in [0usize, 1, 7, 31, 32, 63, 64, 65, 127, 128, 191, 4096, 65536] {
+            let mut data = vec![0x5Au8; len];
+            let base = digest(&data);
+            assert_eq!(base, digest(&data), "digest must be deterministic");
+            if len > 0 {
+                for &pos in &[0, len / 2, len - 1] {
+                    data[pos] ^= 1;
+                    assert_ne!(base, digest(&data), "bit flip at {pos}/{len} must change digest");
+                    data[pos] ^= 1;
+                }
+            }
+        }
+    }
+}
 
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
