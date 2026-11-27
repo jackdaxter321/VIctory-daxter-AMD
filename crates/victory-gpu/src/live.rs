@@ -43,9 +43,15 @@ static READ_ORACLE: AtomicU64 = AtomicU64::new(UNSET);
 static SLOT_RECLAIM: AtomicU64 = AtomicU64::new(UNSET);
 static BAR_BUFFERS_MB: AtomicU64 = AtomicU64::new(UNSET);
 static PIPELINE_WORLD_WAIT_MS: AtomicU64 = AtomicU64::new(UNSET);
+static UP_QUEUE_MODE: AtomicU64 = AtomicU64::new(UNSET);
 /// Count of 1-second telemetry beats with active 3D rendering (`draws >= 1000`).
 /// Once `>= 5`, initial loading and frame-0 lighting-table bakes have completed.
 static WORLD_SETTLED_BEATS: AtomicU64 = AtomicU64::new(0);
+/// Port #16: Hysteresis state for adaptive `VICTORY_UP_QUEUE=auto` (engages only
+/// when `gpu_wait_ms >= 2.5 ms` for 3s so CPU-bound frames pay zero fence cost).
+static GPU_BOUND_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GPU_BOUND_STREAK: AtomicU64 = AtomicU64::new(0);
+static CPU_BOUND_STREAK: AtomicU64 = AtomicU64::new(0);
 
 /// One-shot trigger requested via `zero_trim_now=1`, consumed by `xmem`.
 static ZERO_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -190,6 +196,17 @@ pub(crate) fn pipeline_world_wait_ms() -> Option<u64> {
     opt(&PIPELINE_WORLD_WAIT_MS).map(|v| v.min(5000))
 }
 
+/// Port #16: Live override for `VICTORY_UP_QUEUE`: `Some(0)` = off, `Some(1)` = force on,
+/// `Some(2)` = auto-enable only when GPU-bound (`gpu_wait_ms >= 2.5 ms`).
+pub(crate) fn up_queue_mode() -> Option<u64> {
+    opt(&UP_QUEUE_MODE).map(|v| v.min(2))
+}
+
+/// Port #16: True when the hysteresis detector sees sustained GPU wait (`>= 2.5 ms`).
+pub(crate) fn gpu_bound() -> bool {
+    GPU_BOUND_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// True once the title has rendered at least 5 seconds of 3D scenes/world
 /// (`draws >= 1000`), safely past initial loading and frame-0 lighting bakes.
 pub(crate) fn world_settled() -> bool {
@@ -229,7 +246,19 @@ pub(crate) fn note_frame_stats(
         WORLD_SETTLED_BEATS.fetch_add(1, Ordering::Relaxed);
     }
     LAST_CPU_MS_X10.store(x10(cpu_ms), Ordering::Relaxed);
-    LAST_GPU_MS_X10.store(x10(gpu_ms), Ordering::Relaxed);
+    let gpu_x10 = x10(gpu_ms);
+    LAST_GPU_MS_X10.store(gpu_x10, Ordering::Relaxed);
+    if gpu_x10 >= 25 {
+        CPU_BOUND_STREAK.store(0, Ordering::Relaxed);
+        if GPU_BOUND_STREAK.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+            GPU_BOUND_ACTIVE.store(true, Ordering::Relaxed);
+        }
+    } else if gpu_x10 <= 5 {
+        GPU_BOUND_STREAK.store(0, Ordering::Relaxed);
+        if CPU_BOUND_STREAK.fetch_add(1, Ordering::Relaxed) + 1 >= 5 {
+            GPU_BOUND_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
     LAST_COPY_MS_X10.store(x10(copy_ms), Ordering::Relaxed);
     LAST_TEX_MS_X10.store(x10(tex_ms), Ordering::Relaxed);
     LAST_BACK_MS_X10.store(x10(back_ms), Ordering::Relaxed);
@@ -301,6 +330,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     let mut s_reclaim = UNSET;
     let mut b_bufs = UNSET;
     let mut p_world_wait = UNSET;
+    let mut uq_mode = UNSET;
     let mut reclaim = false;
     let mut zero_trim = false;
 
@@ -342,6 +372,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
             "slot_reclaim" => s_reclaim = val,
             "bar_buffers_mb" => b_bufs = val,
             "pipeline_world_wait_ms" => p_world_wait = val,
+            "up_queue" => uq_mode = val,
             "reclaim_now" if val != 0 => reclaim = true,
             "zero_trim_now" if val != 0 => zero_trim = true,
             _ => {}
@@ -373,6 +404,7 @@ fn apply_tune_text(text: &str) -> (bool, bool) {
     SLOT_RECLAIM.store(s_reclaim, Ordering::Relaxed);
     BAR_BUFFERS_MB.store(b_bufs, Ordering::Relaxed);
     PIPELINE_WORLD_WAIT_MS.store(p_world_wait, Ordering::Relaxed);
+    UP_QUEUE_MODE.store(uq_mode, Ordering::Relaxed);
     TUNE_REVISION.fetch_add(1, Ordering::Relaxed);
     (reclaim, zero_trim)
 }

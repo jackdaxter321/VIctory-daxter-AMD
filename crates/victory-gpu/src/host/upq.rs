@@ -31,14 +31,32 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether it is on now (`VICTORY_UP_QUEUE=1`, or its phase of `VICTORY_AB`).
+/// Whether it is on now (`VICTORY_UP_QUEUE=1`, `auto`, live `up_queue=0|1|2`,
+/// or its phase of `VICTORY_AB`). Port #16: `auto` keeps the copy queue off
+/// while CPU-bound (`gpu_wait_ms == 0`) and engages automatically once
+/// sustained `gpu_wait_ms >= 2.5 ms` is detected.
 pub(super) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_UP_QUEUE") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_QUEUE").is_some_and(|v| v == "1"))
+    if let Some(mode) = crate::live::up_queue_mode() {
+        return match mode {
+            0 => false,
+            1 => true,
+            _ => crate::live::gpu_bound(),
+        };
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_UP_QUEUE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("auto") | Some("2") => 2,
+        _ => 0,
+    }) {
+        1 => true,
+        2 => crate::live::gpu_bound(),
+        _ => false,
+    }
 }
 
 /// The most bytes one submission sends this way; more go as before.

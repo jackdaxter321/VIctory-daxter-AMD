@@ -31,7 +31,7 @@ $settings = @{
     # Pure memory/CPU/ReBAR optimizations (zero visual changes) + head-fix per-heap stride sweep
     # Keep ReBAR & loose window caps at 2048 MiB so 16 GB VRAM always has 3+ GB headroom for world textures!
     VICTORY_RESIDENCY = '1'; VICTORY_ZERO_TRIM = '1'; VICTORY_WINDOW_BUDGET_MB = '2048'; VICTORY_WINDOWS_BAR_MB = '2048'
-    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1536'
+    VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_CARD_BUFFERS_MB = '1536'
     VICTORY_DSTORAGE_STAGING_MB = '256'; VICTORY_SWEEP_PER_HEAP = '1'; VICTORY_XMA_REFILL = '1'
     VICTORY_WIDE_SPIN = '0'; VICTORY_LAND_SPIN = '0'; VICTORY_BURY_LAG = '24'
     VICTORY_GUARD_HOT = '50'; VICTORY_GUARD_REST = '10000'
@@ -58,11 +58,12 @@ if ($Safe) {
     $settings.VICTORY_PORT_SLOT_RECLAIM = '0'; $settings.VICTORY_PORT_GPU_DETILE = '0'
     $settings.VICTORY_COPY_BESIDE = '0'; $settings.VICTORY_STORE_BESIDE = '0'
     $settings.Remove('VICTORY_WINDOWS_BAR_MB')
-    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
+    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_KB')
+    $settings.VICTORY_UP_QUEUE = '0'
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_REFRESH_FRONT = '1'
     $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'
-    $settings.VICTORY_RELAY_KEEP_SNAPS = '1'
+    $settings.VICTORY_RELAY_KEEP_SNAPS = '1'; $settings.VICTORY_UP_QUEUE = 'auto'
     # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7, #8B/8C, #9, #10, #11, #24, #25)
     $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'
