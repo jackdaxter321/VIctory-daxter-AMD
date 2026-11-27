@@ -15,25 +15,24 @@ Across 30+ minutes of live telemetry (`%LOCALAPPDATA%\victory\ram_census.txt`), 
 
 ### 1.1 Measured Progression So Far (Series X 1080p, 100% Lossless)
 
-| Scene Type | Baseline (No Ports) | With Ports #1,#2,#5,#6,#7 + Hot Rev 6 | Current Gap to 30 FPS (`33.3 ms`) | Current Gap to 60 FPS (`16.6 ms`) |
-|---|---:|---:|---:|---:|
-| **Cutscene (`~2,600 draws`)** | `60.6 ms` (`16.5 FPS`) | **`42.2 ms` (`23.7 FPS`)** | `-8.9 ms` | `-25.6 ms` |
-| **Open World (`~3,600 draws`)** | `65.7 ms` (`15.2 FPS`) | **`48.5 ms` (`20.6 FPS`)** | `-15.2 ms` | `-31.9 ms` |
-| **Heavy City (`~6,300 draws`)** | `64.5 ms` (`15.5 FPS`) | **`53.3 ms` (`18.8 FPS`)** | `-20.0 ms` | `-36.7 ms` |
-| **Extreme City (`~9,000 draws`)** | `97.8 ms` (`10.2 FPS`) | **`63.5 ms` (`15.8 FPS`)** | `-30.2 ms` | `-46.9 ms` |
+| Scene Type | Baseline (No Ports) | Ports #1,#2,#5,#6,#7 + Hot Rev 6 | **Current Rebased Build** *(Fused `ask_once`, `wide_each_ref`, `relay_keep_snaps=1`, Parallel Preludes, `ask_spread=0`, `join_parts=8`, RDNA4 v2)* | Remaining Gap to 30 FPS (`33.3 ms`) | Remaining Gap to 60 FPS (`16.6 ms`) |
+|---|---:|---:|---:|---:|---:|
+| **Scene / Light World (`~3.2k draws`)** | `60.6 ms` (`16.5 FPS`) | `42.2 ms` (`23.7 FPS`) | **`34.2 ms` (`29.2 FPS`, `prep=25.8 ms`)** | **`-0.9 ms`** | `-17.6 ms` |
+| **Open World (`~4.6k–5.0k draws`)** | `65.7 ms` (`15.2 FPS`) | `48.5 ms` (`20.6 FPS`) | **`40.0 ms` (`25.0 FPS`, `prep=27.8 ms`)** | **`-6.7 ms`** | `-23.4 ms` |
+| **Heavy City (`~5.7k–5.9k draws`)** | `64.5 ms` (`15.5 FPS`) | `53.3 ms` (`18.8 FPS`) | **`41.8 ms` (`23.9 FPS`, `prep=26.9 ms`)** | **`-8.5 ms`** | `-25.2 ms` |
 
-### 1.2 Per-Stage `cpu_prep_ms` X-Ray (Pre-Final-Build Reference, `37.5–60.3 ms` Total)
+### 1.2 Live Per-Stage X-Ray (Current Build, `ask_spread=0`, `join_parts=8`, `relay_keep_snaps=1`, `gpu_wait_ms=0.0 ms`)
 
-| Stage in `Host::submit()` | Cutscene (`2.6k draws`) | Heavy World (`6.3k draws`) | Primary Root Cause |
+| Stage | Light World (`3.2k draws`: `34.2 ms`) | Heavy World (`5.7k draws`: `41.8 ms`) | Primary Root Cause |
 |---|---:|---:|---|
-| `front_ms` (refresh + deferred + prelude) | `16.3 ms` | `22.0–30.3 ms` | `copy_ms` (`11–18 ms` copying dirty title buffers) + serial D3D12 prelude/deferred overhead (`5–12 ms`) |
-| `snap_ms` (`take_snapshots`) | `7.5 ms` | `7.1–8.9 ms` | Re-copying CPU-side shader-written buffers before every submission |
-| `ask_ms` (`watch::ask_once`) | `5.7 ms` | `6.8–7.8 ms` | Kernel `GetWriteWatch` page-table walks + global journal lock contention |
-| `heaps_ms` (`SyncedHeaps` + `make_waiting`) | `2.7–3.8 ms` | `1.2–7.4 ms` | Waiting for `victory-heap-sync` + descriptor mirroring |
-| `card_ms` (`card_before` + `send::take`) | `2.6 ms` | `2.4–3.8 ms` | Staging dirty CPU→VRAM card buffer uploads + hash dispatches |
-| `stale_ms` (`stale_under_flights`) | `1.5 ms` | `2.5–4.2 ms` | Merging CPU writes into buffers under in-flight shader writes |
-| **Async `back_ms` (`relay_worker`)** | `18.3 ms` | `20.0–31.8 ms` | CPU compare (`find_pieces`) + `land_back` merging shader writes to title RAM (competes for 8C/16T cores!) |
-| **Unaccounted `gap` (`frame_ms - prep`)** | `4.7 ms` | `6.5–12.6 ms` | Game threads recording 36k–67k list calls, write-guard faults, streaming/transition faults |
+| **`front_ms`** (`copy_ms` `9.4–10.6` + prelude/deferred `5.0–5.4`) | **`14.5 ms`** | **`15.8 ms`** | Copying dirty >4 GiB title shadow buffers (`copy_ms`) + D3D12 prelude/deferred recording |
+| **`gap`** (`frame_ms - cpu_prep_ms`) | **`8.4 ms`** | **`14.9 ms`** | **Scales `+6.5 ms` with draw count (`3.2k → 5.7k`)**: 36k–67k list calls hitting `HostList` mutexes/HashMaps + `back_ms` core contention + 11k/s transition faults |
+| **`ask_ms`** (`watch::ask_once`, `ask_spread=0`) | **`5.3 ms`** | **`5.3 ms`** | Kernel `GetWriteWatch(RESET)` page-table walks & cross-core TLB shootdowns |
+| **`card_ms`** (`card_before` + `send::take`) | **`2.1 ms`** | **`2.1 ms`** | Staging dirty CPU→VRAM card uploads + GPU hash passes |
+| **`stale_ms`** (`stale_under_flights`) | **`1.5 ms`** | **`1.7 ms`** | Merging CPU writes into buffers under in-flight shader writes |
+| **`heaps_ms`** (`SyncedHeaps` + `make_waiting`) | **`1.4 ms`** | **`1.1 ms`** | Waiting for `victory-heap-sync` + descriptor mirroring |
+| **`snap_ms`** (`take_snapshots`, `snap_mb=4.9 MB`) | **`0.6 ms`** | **`0.8 ms`** | **Crushed `-90%` by `relay_keep_snaps=1`** (was `7.1–8.9 ms` / `30+ MB`!) |
+| *(Async)* **`back_ms`** (`relay_worker` + `land` + `wide`) | *`12.0 ms`* | *`14.6 ms`* | Burns 4+ cores on 8C/16T 5700X, inflating `gap` and `front_ms` |
 
 ### 1.3 Already Implemented in Current Build (Foundation)
 1. **Renderer Ports #1, #2, #5, #6, #7 enabled:** In-place 174 MB 32-bit constants heap (`VICTORY_PORT_CONSTANTS=1`), byte-checked descriptor store hooks (`VICTORY_PORT_DESCRIPTORS=1`), raw 16-byte in-place CBVs (`VICTORY_PORT_CBV=1`), shared `GUARDS` `RwLock` + per-block atomic claims (`VICTORY_PORT_GUARD=1`), early heap sync + 64-shard journal (`VICTORY_PORT_JOURNAL=1`).
@@ -263,14 +262,31 @@ Once Ports #8–#15 bring CPU frame time below **`16.6 ms`**, the RX 9070 XT GPU
 
 ---
 
-## 4. Phased Implementation Roadmap & Cumulative Target Gains
+## 4. Data-Driven Priority Ranking & Phased Roadmap
 
-| Phase | Ports Included | Target `cpu_prep_ms` (World) | Projected Cutscene FPS | Projected Open-World FPS |
+Ranked strictly by **measured live ms saved ÷ (complexity + regression/glitch risk)** from Section 1.2's live X-ray:
+
+| Priority | Port | Why This Rank (Measured Evidence) | Target Milestone |
+|---:|---|---|---|
+| **#1** | **Port #12A** *(Lock-Free `HostList` Recording + Flat State Tables, without Bindless yet)* | `gap` jumped **`8.4 ms → 14.9 ms` (`+6.5 ms`)** purely scaling with draw count (`3.2k → 5.7k`). Medium complexity, **Low visual risk**, directly hits the #1 heavy-city bottleneck (`-4 to -7 ms`). | **30+ FPS locked** (`28–36 FPS`) |
+| **#2** | **Port #11** *(Selective CPU-Readback Whitelisting + VEH Read-Oracle + GPU Diff-Pack)* | `back_ms` (`12–14.6 ms`) + `card_ms` (`2.1 ms`) + `stale_ms` (`1.6 ms`) + `snap_ms` (`0.7 ms`) burn 4+ cores on 5700X. VEH oracle keeps visual risk **Very Low** (`-5 to -9 ms` wall time). | **35–42 FPS everywhere** |
+| **#3** | **Port #13** *(Descriptor-Slot Weak Reference Reclamation)* | `loose_windows_mib` already hit `3,436 MiB` (`ws=20.6 GB`, `11.4k` transition faults/s) after just 7 min. Eliminates 32 GB long-session degradation & `-2 to -4 ms` fault drag. | **Rock-solid 30–60 min stability** |
+| **#4** | **Port #8** *(Generalized In-Place Zero-Copy Above 4 GiB + Allocator Upload Rings)* | Attacks the largest remaining CPU slab: `copy_ms` (`9.4–10.6 ms`) + `ask_ms` (`5.3 ms`) = **`~15 ms`**. Highest complexity/risk, so tackled after 35–40 FPS is safely locked. | **48–60 FPS** |
+| **#5** | **Port #10** *(Multi-Stage Pipelined `victory-submit`)* | Overlaps `front_ms` prelude (`~5 ms`), `card_ms`, and `heaps_ms` across `N`/`N+1` submissions (`-4 to -7 ms`). Even stronger once Ports #11 & #8 clear ordering hazards. | **55–65 FPS** |
+| **#6** | **Port #15** *(Async GPU Compute Texture Detiling)* | Moves streaming texture detiling off 5700X cores onto idle RX 9070 XT Async Compute (`-2 to -6 ms` driving/streaming spikes). | **Smoother driving p99** |
+| **#7** | **Port #9** *(Binary-Patched Hot Buffer Writers)* | Eliminates remaining `ask_ms` (`~3–5 ms`) + kernel TLB shootdowns for any dynamic buffers still not in-place after Port #8. | **60+ FPS heavy city** |
+| **#8** | **Port #12B** *(Native PC Bindless Descriptors)* | Deletes per-draw `fresh_tables` cloning/patching in 6k–9k draw scenes. Highest visual-glitch risk, so isolated until needed for 60+ FPS in 9k-draw districts. | **60+ FPS extreme 9k city** |
+| **#9** | **Port #16** *(GPU-Side: Dead RT Cull + `UP_QUEUE` + Async Compute + FSR 4.1.2)* | Currently `gpu_wait_ms = 0.0 ms`, so **only turn on once CPU drops below `16.6 ms`**, unlocking `65–90+ FPS` at 1080p/1440p/4K FSR 4! | **65–90+ FPS** |
+| *(Done)* | **Port #14** *(Offline `PORT_CBV` Shader Pre-Translation + Auto `warm --used`)* | **Already completed for offline shaders (`25,790` cached) & auto `warm --used` in `play.ps1`!** Only non-blocking background PSO compilation (`pipeline/make.rs`) remains optional. | **Zero traversal hitches** |
+
+### Cumulative Phased Targets
+
+| Phase | Ports Included | Target `cpu_prep_ms` (World) | Projected Scene / Light World FPS | Projected Heavy Open-World FPS |
 |---|---|---:|---:|---:|
-| **Current Baseline (Built Today)** | Ports #1,#2,#5,#6,#7 + Fused `ask_once` + Lock-free `wide_each_ref` + Relay Incremental Snaps + Parallel Preludes | `~26–36 ms` | **`~27–32 FPS`** | **`~21–26 FPS`** |
-| **Phase 1 (Locked 30–40 FPS Everywhere)** | **Port #11** (Selective CPU-Readback Whitelisting + Read-Oracle + GPU Diff-Pack) + **Port #13** (Descriptor Slot Reclamation) + **Port #14** (`--port-cbv` Pre-Warm) | **`~18–24 ms`** | **`~38–48 FPS`** | **`~32–40 FPS`** |
-| **Phase 2 (45–60 FPS Open World)** | **Port #8** (In-Place Zero-Copy >4 GiB + Upload-Ring Allocator Patches) + **Port #10** (Multi-Stage Pipelined Submit) + **Port #15** (Async GPU Compute Detiling) | **`~11–15 ms`** | **`~55–60+ FPS`** | **`~45–55 FPS`** |
-| **Phase 3 (60 FPS+ Everywhere)** | **Port #9** (Patched Hot Buffer Writers) + **Port #12** (Direct Lock-Free Recording & Native Bindless Descriptors) + **Port #16** (Async Compute + `UP_QUEUE` + Dead RT Cull) | **`<= 8–10 ms`** | **`60–90+ FPS`** | **`60+ FPS`** |
+| **Measured Today** | Ports #1,#2,#5,#6,#7 + Fused `ask_once` + `wide_each_ref` + `relay_keep_snaps=1` + Parallel Preludes + `ask_spread=0` + `join_parts=8` | **`25.8–27.8 ms`** | **`29.2 FPS` (`34.2 ms`)** | **`23.9–25.0 FPS` (`40.0–41.8 ms`)** |
+| **Phase 1 (Locked 35–42 FPS Everywhere)** | **#1 Port #12A** (Lock-Free `HostList`) + **#2 Port #11** (Read-Oracle & Selective UAV Whitelisting) + **#3 Port #13** (Descriptor Reclamation) | **`~18–21 ms`** | **`~42–50 FPS`** | **`~34–40 FPS`** |
+| **Phase 2 (50–60 FPS Open World)** | **#4 Port #8** (In-Place Zero-Copy >4 GiB) + **#5 Port #10** (Pipelined Submit) + **#6 Port #15** (Async Compute Detiling) | **`~10–14 ms`** | **`~60+ FPS`** | **`~48–58 FPS`** |
+| **Phase 3 (60–90+ FPS Everywhere)** | **#7 Port #9** (Patched Writers) + **#8 Port #12B** (Native Bindless) + **#9 Port #16** (GPU Dead RT Cull + `UP_QUEUE` + FSR 4.1.2) | **`<= 8–10 ms`** | **`70–90+ FPS`** | **`60–75+ FPS`** |
 
 ---
 

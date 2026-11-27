@@ -52,8 +52,8 @@ if ($Safe) {
     $settings.Remove('VICTORY_WINDOWS_BAR_MB')
     $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
 } else {
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '4'; $settings.VICTORY_REFRESH_FRONT = '1'
-    $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_ASK_SPREAD = '1'
+    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_REFRESH_FRONT = '1'
+    $settings.VICTORY_UPLOAD_AHEAD = '1'; $settings.VICTORY_JOIN_BARRIERS = '1'
     $settings.VICTORY_RELAY_KEEP_SNAPS = '1'
     # Built-in 100%-lossless GTA 6 renderer ports (#1, #2, #5, #6, #7) — massive CPU prep reduction!
     $settings.VICTORY_PORT_CONSTANTS = '1'
