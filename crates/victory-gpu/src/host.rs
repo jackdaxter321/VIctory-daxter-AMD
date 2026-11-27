@@ -10193,12 +10193,17 @@ impl Presenter {
             return;
         }
         let prev = self.display_mode;
-        // Drain all in-flight GPU work and reset present lists so zero back-buffer
-        // references remain alive across any fullscreen or resize transition.
-        settle_now(WHY_SYNC);
-        self.copy.reset();
-        for (list, _) in &self.ahead {
-            list.reset();
+        if prev == DisplayMode::Exclusive || target == DisplayMode::Exclusive {
+            // Drain all in-flight GPU work and reset+close present lists so zero back-buffer
+            // references remain alive across exclusive fullscreen / ResizeBuffers transitions,
+            // while keeping every idle list CLOSED as expected by the next `copy.reset()`.
+            settle_now(WHY_SYNC);
+            self.copy.reset();
+            self.copy.close();
+            for (list, _) in &self.ahead {
+                list.reset();
+                list.close();
+            }
         }
         // SAFETY: live HWND; GPU is idle; all DXGI fullscreen calls run on `victory-window`.
         unsafe {
@@ -11009,7 +11014,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                "presenting to a window (F11: Borderless Fullscreen, F10/Alt+Enter: Exclusive Fullscreen, F9: Cycle)"
+                "presenting to a window (F11: Borderless, F10/Alt+Enter: Exclusive, F9: Cycle, F8: FPS Overlay, F3: HUD)"
             );
             self.log_video_memory("right after the swap chain is made");
             let mut made = Presenter {

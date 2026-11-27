@@ -1,19 +1,17 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): a sleek
-//! dark HUD in the upper left corner with large coloured FPS, live frame-time
-//! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
-//! carries them. Made again twice a second from the counters of the frame-rate
-//! line, memory and textures; a frame itself only copies the box out of a
-//! buffer in the card's memory onto the swap chain's buffer.
+//! On-screen FPS & diagnostics overlay (`VICTORY_PANEL=fps|1`; off by default):
+//! rendered directly onto the swap chain back buffer so it works in Windowed,
+//! Borderless Fullscreen, and True Exclusive Fullscreen.
+//! - `F8`: toggle compact corner FPS pill (`31 FPS | 32.0MS`, near-zero CPU cost)
+//! - `F3`: cycle Off -> Compact FPS -> Full Diagnostics HUD -> Off
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -24,9 +22,34 @@ const EVERY: Duration = Duration::from_millis(250);
 /// Base 5x7 glyph bitmap size.
 const GLYPH: (u32, u32) = (5, 7);
 
-/// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
+/// Logical canvas dimensions for the full HUD (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
 const BASE_H: u32 = 354;
+
+/// Logical canvas dimensions for the compact fullscreen FPS pill (1x / 2x).
+const FPS_W: u32 = 224;
+const FPS_H: u32 = 32;
+/// Corner inset (logical pixels) for the compact FPS pill.
+const FPS_MARGIN: u32 = 10;
+
+/// Overlay display mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Mode {
+    Off = 0,
+    Fps = 1,
+    Full = 2,
+}
+
+impl Mode {
+    fn from_u8(v: u8) -> Mode {
+        match v {
+            1 => Mode::Fps,
+            2 => Mode::Full,
+            _ => Mode::Off,
+        }
+    }
+}
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -53,29 +76,71 @@ const YELLOW: [u8; 3] = [245, 208, 66];
 const ORANGE: [u8; 3] = [246, 134, 54];
 const RED: [u8; 3] = [242, 76, 66];
 
-fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
-}
-
-/// Whether it is shown now.
-fn shown() -> &'static AtomicBool {
-    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
-    SHOWN.get_or_init(|| AtomicBool::new(asked()))
-}
-
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
+fn startup_mode() -> Mode {
+    match std::env::var("VICTORY_PANEL")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fps" | "compact" | "mini") => Mode::Fps,
+        Some("1" | "full" | "true" | "yes" | "on") => Mode::Full,
+        _ => Mode::Off,
     }
+}
+
+/// Active overlay mode (`Mode as u8`).
+fn current_mode_cell() -> &'static AtomicU8 {
+    static MODE: OnceLock<AtomicU8> = OnceLock::new();
+    MODE.get_or_init(|| AtomicU8::new(startup_mode() as u8))
+}
+
+fn current_mode() -> Mode {
+    Mode::from_u8(current_mode_cell().load(Ordering::Relaxed))
+}
+
+/// Returns true if our process owns the foreground window.
+fn window_focused() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// Edge-triggered key press helper for `F3` (cycle) and `F8` (compact FPS toggle).
+fn poll_hotkey(vk: u16, down_state: &AtomicBool) -> bool {
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+    if down_state.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    window_focused()
+}
+
+/// Updates the overlay mode on `F8` (toggle compact FPS) or `F3` (cycle Off -> FPS -> Full).
+/// Returns `true` if the mode changed.
+fn poll_mode_keys() -> bool {
+    static F3_DOWN: AtomicBool = AtomicBool::new(false);
+    static F8_DOWN: AtomicBool = AtomicBool::new(false);
+    let f8 = poll_hotkey(VK_F8, &F8_DOWN);
+    let f3 = poll_hotkey(VK_F3, &F3_DOWN);
+    if !f8 && !f3 {
+        return false;
+    }
+    let cur = current_mode();
+    let next = if f8 {
+        match cur {
+            Mode::Fps => Mode::Off,
+            Mode::Off | Mode::Full => Mode::Fps,
+        }
+    } else {
+        match cur {
+            Mode::Off => Mode::Fps,
+            Mode::Fps => Mode::Full,
+            Mode::Full => Mode::Off,
+        }
+    };
+    current_mode_cell().store(next as u8, Ordering::Relaxed);
+    true
 }
 
 /// Seven rows of five dots, the leftmost the highest bit.
@@ -535,6 +600,18 @@ fn trunc(s: &str, max: usize) -> String {
     if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
 }
 
+/// Paints the lightweight compact corner FPS pill (`31 FPS | 32.0MS`).
+fn paint_fps(fps: f64, frame_ms: f64) -> Canvas {
+    let mut c = Canvas::new(FPS_W, FPS_H, BG);
+    c.border(0, 0, FPS_W, FPS_H, BORDER);
+    let fps_str = format!("{:.0} FPS", fps.round().min(999.0));
+    let mut x = c.text(10, 9, 2, fps_color(fps), &fps_str);
+    x = c.text(x, 9, 2, SEP, " | ");
+    let ms_str = format!("{:.1}MS", frame_ms.min(999.9));
+    c.text(x, 9, 2, WHITE, &ms_str);
+    c
+}
+
 /// Paints the full colour HUD canvas.
 fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
@@ -665,6 +742,8 @@ struct Buffers {
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
+    /// Dimensions (in device pixels) of the canvas most recently written into `uploads[turn]`.
+    active_size: (u32, u32),
     /// The upload written last.
     turn: usize,
     /// It is not in the card's buffer yet.
@@ -703,15 +782,35 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        Some(Buffers {
+            format,
+            scale,
+            pitch,
+            uploads,
+            card: card?,
+            active_size: (width, height),
+            turn: 0,
+            fresh: false,
+            uploaded: false,
+        })
+    }
+
+    fn write_canvas(&mut self, canvas: &Canvas) {
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
+        self.turn = (self.turn + 1) % UPLOADS;
+        // SAFETY: a mapped upload buffer of at least `picture.len()` bytes (since canvas <= BASE_W x BASE_H),
+        // which the card read a second or more ago.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        self.active_size = (canvas.w as u32 * self.scale, canvas.h as u32 * self.scale);
+        self.fresh = true;
     }
 
     fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
+        self.write_canvas(&paint_hud(snap));
+    }
+
+    fn write_fps(&mut self, fps: f64, frame_ms: f64) {
+        self.write_canvas(&paint_fps(fps, frame_ms));
     }
 }
 
@@ -727,7 +826,11 @@ pub(super) struct Panel {
     history: VecDeque<f32>,
     cpu: CpuMeter,
     last_size: (u32, u32),
+    /// Compact FPS sample `(fps, frame_ms)` updated every `EVERY` in `Mode::Fps`.
+    compact: Option<(f64, f64)>,
     snap: Option<Snapshot>,
+    /// Mode whose picture is currently staged in `buffers`.
+    rendered_mode: Mode,
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -746,7 +849,9 @@ impl Panel {
             history: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (0, 0),
+            compact: None,
             snap: None,
+            rendered_mode: Mode::Off,
             changed: false,
             buffers: None,
             failed: false,
@@ -756,41 +861,63 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
-        if !shown().load(Ordering::Relaxed) {
+        let switched = poll_mode_keys();
+        let mode = current_mode();
+        if mode == Mode::Off {
             self.frames = 0;
             return;
         }
         let now = Instant::now();
         let dt_ms = (now - self.last).as_secs_f64() * 1e3;
+        if switched {
+            self.changed = true;
+        }
         if self.frames == 0 && now - self.last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
             self.frames = 0;
-            self.cpu.sample();
-        } else {
-            if self.history.len() == HISTORY {
-                self.history.pop_front();
+            if mode == Mode::Full {
+                self.cpu.sample();
             }
-            self.history.push_back(dt_ms as f32);
-            self.worst = self.worst.max(dt_ms);
+        } else {
+            if mode == Mode::Full {
+                if self.history.len() == HISTORY {
+                    self.history.pop_front();
+                }
+                self.history.push_back(dt_ms as f32);
+                self.worst = self.worst.max(dt_ms);
+            }
             self.last = now;
         }
         self.frames += 1;
         let elapsed = now - self.since;
-        if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
+        // On a fresh switch into Fps/Full with no sample yet, wait at least 2 frames (or EVERY)
+        // so the very first number shown is already accurate instead of 0.
+        let need_first = (mode == Mode::Fps && self.compact.is_none())
+            || (mode == Mode::Full && self.snap.is_none());
+        let ready = elapsed >= EVERY
+            || (line && elapsed * 2 >= EVERY)
+            || (need_first && self.frames >= 2 && elapsed >= Duration::from_millis(50));
+        if !ready {
             return;
         }
+        let frames = f64::from(self.frames);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let fps = 1e3 / ms.max(0.001);
+
+        if mode == Mode::Fps {
+            self.compact = Some((fps, ms));
+            self.changed = true;
+            (self.since, self.frames, self.worst) = (now, 0, 0.0);
+            self.cost = now.elapsed();
+            return;
+        }
+
         let Some(host) = super::host() else { return };
         self.cpu.sample();
-        let frames = f64::from(self.frames);
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
 
-        let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let fps = 1e3 / ms.max(0.001);
         let idle = (c[1] / 1e3).min(ms);
         let gpu_ms = (ms - idle).max(0.0);
         let gpu_pct = ((gpu_ms / ms.max(0.001)) * 100.0).clamp(0.0, 100.0).round() as u32;
@@ -819,6 +946,7 @@ impl Panel {
         let (sys_used, sys_total, sys_commit, _) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
 
+        self.compact = Some((fps, ms));
         self.snap = Some(Snapshot {
             fps,
             frame_ms: ms,
@@ -854,8 +982,8 @@ impl Panel {
         self.cost = now.elapsed();
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
+    /// Records the copy of the overlay box onto `back`, a buffer of the swap chain
+    /// of that size and format in the state to be copied into.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -865,12 +993,23 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        let mode = current_mode();
+        if mode == Mode::Off || self.failed {
             return;
         }
-        let Some(snap) = self.snap.as_ref() else {
-            return;
-        };
+        match mode {
+            Mode::Fps => {
+                if self.compact.is_none() {
+                    return;
+                }
+            }
+            Mode::Full => {
+                if self.snap.is_none() {
+                    return;
+                }
+            }
+            Mode::Off => return,
+        }
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
@@ -884,10 +1023,33 @@ impl Panel {
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
+        if std::mem::take(&mut self.changed) || self.rendered_mode != mode {
+            match mode {
+                Mode::Fps => {
+                    if let Some((fps, ms)) = self.compact {
+                        buffers.write_fps(fps, ms);
+                        self.rendered_mode = Mode::Fps;
+                    }
+                }
+                Mode::Full => {
+                    if let Some(snap) = self.snap.as_ref() {
+                        buffers.write(snap);
+                        self.rendered_mode = Mode::Full;
+                    }
+                }
+                Mode::Off => return,
+            }
         }
-        let (w, h) = size(scale);
+        let (w, h) = buffers.active_size;
+        let (dst_x, dst_y) = if mode == Mode::Fps {
+            let m = FPS_MARGIN * scale;
+            (
+                if m + w <= width { m } else { 0 },
+                if m + h <= height { m } else { 0 },
+            )
+        } else {
+            (0, 0)
+        };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -899,7 +1061,8 @@ impl Panel {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
+                let copy_bytes = u64::from(buffers.pitch) * u64::from(h);
+                list.CopyBufferRegion(&buffers.card, 0, &buffers.uploads[buffers.turn].0, 0, copy_bytes);
                 list.ResourceBarrier(&[transition(
                     &buffers.card,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -932,11 +1095,13 @@ impl Panel {
                 left: 0,
                 top: 0,
                 front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
+                right: w.min(width.saturating_sub(dst_x)),
+                bottom: h.min(height.saturating_sub(dst_y)),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            if part.right > 0 && part.bottom > 0 {
+                list.CopyTextureRegion(&to, dst_x, dst_y, 0, &from, Some(&part));
+            }
         }
         self.cost += began.elapsed();
     }
@@ -1035,6 +1200,22 @@ mod tests {
             assert_eq!(packed.len(), pitch * height as usize);
             let mut border = [0u8; 4];
             encode(DXGI_FORMAT_R10G10B10A2_UNORM, BORDER, &mut border);
+            assert_eq!(&packed[0..4], &border);
+        }
+    }
+
+    #[test]
+    fn compact_fps_pill_paints_and_fits_in_buffer() {
+        let canvas = paint_fps(31.4, 31.8);
+        assert_eq!((canvas.w, canvas.h), (FPS_W as usize, FPS_H as usize));
+        for scale in [1u32, 2] {
+            let (full_w, full_h) = size(scale);
+            let pitch = (full_w * 4).next_multiple_of(256) as usize;
+            let packed = canvas.pack(scale, DXGI_FORMAT_R8G8B8A8_UNORM, pitch);
+            assert_eq!(packed.len(), pitch * (FPS_H * scale) as usize);
+            assert!(packed.len() <= pitch * full_h as usize);
+            let mut border = [0u8; 4];
+            encode(DXGI_FORMAT_R8G8B8A8_UNORM, BORDER, &mut border);
             assert_eq!(&packed[0..4], &border);
         }
     }
