@@ -90,10 +90,10 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
+git clone https://github.com/jackdaxter321/VIctory-daxter-AMD
+cd VIctory-daxter-AMD
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
+cargo build --locked --release -p victory --bin victory
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
@@ -136,16 +136,31 @@ target\diag\victory.exe shaders <the shader archives>   # every shader translate
 target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
 ```
 
+### In-game `F1` settings menu & AMD FSR 3 Frame Generation (2x)
+
+- **Press `F1` in-game** (works in both **XSEmu** and standalone launches, in Windowed, Borderless, and Exclusive Fullscreen) to open the built-in settings menu:
+  - Navigate with `Up`/`Down`, change values with `Left`/`Right`, press `Enter` on actions, `Esc` or `F1` to close.
+  - Configure **Preset** (`AUTO` / `min` 1080p / `med` 1440p / `max` 4K), **FSR 4K Upscaler**, **FSR 3 Frame Gen (2x)**, **Frame Rate Cap** (`60` / `120` / `30` / `Unlimited`), **Ray Tracing**, **Ambient Light**, **GTA KB+M**, **Trigger Rumble**, **FPS Overlay** (live), **Safe Mode**, and **Auto Warm PSOs**.
+  - Changes auto-save to `<data_dir>/settings.txt` (in XSEmu: `{runnerDir}\data\settings.txt`, which XSEmu never overwrites). Choose **`[ SAVE AND RESTART ]`** to flush the pipeline cache and relaunch with your new settings applied.
+- **AMD FSR 3 Frame Generation (2x):**
+  - Download AMD's signed FidelityFX SDK 2.x DLLs from [AMD FidelityFX SDK `Kits/FidelityFX/signedbin`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin):
+    - `amd_fidelityfx_loader_dx12.dll`
+    - `amd_fidelityfx_framegeneration_dx12.dll`
+    - *(optional, for `-Fsr4K`)* `amd_fidelityfx_upscaler_dx12.dll`
+  - Drop them into **`<data_dir>\fidelityfx\`** (in XSEmu: click **Open executable folder** on the runner card, go up one folder into `data\`, create a `fidelityfx\` folder, and copy the DLLs there) — or set `VICTORY_FIDELITYFX_DIR` / `[paths].fidelityfx_dir`.
+  - Enable **FSR 3 Frame Gen** in the **`F1`** menu (then **Save and Restart**), pass `-FsrFrameGen` to `scripts\play.ps1`, or set `VICTORY_FSR_FRAMEGEN=1`. Once started with FSR 3 FG active, you can also toggle it on/off live in the `F1` menu.
+  - Both the in-game menu design and the FidelityFX SDK 2.x Frame Generation bridge were adapted from [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (GPL-3.0-or-later) along with shader (`s_min`/`s_max` SCC, constant-table VRAM reduction) and texture-pool fragmentation fixes.
+
 ### Using with XSEmu
 
-1. In XSEmu, open **Runners → Add custom runner**, paste this repository URL, and click **Build and install**.
-2. All fork optimizations, renderer ports (`VICTORY_PORT_*`), head-fix stride sweep (`VICTORY_SWEEP_PER_HEAP=1`), 60 FPS unlock, ambient lighting, and pipeline recording (`VICTORY_PIPELINE_BOOK=1`) are built into `victory.exe` by default — you get the same runtime as `scripts\play.ps1` without needing the script. Set `VICTORY_SAFE=1` to fall back to safe mode.
-3. **Switching between `min`, `med`, and `max` presets in XSEmu:**
-   - By default, XSEmu's **Console** setting controls the mode: set **Series X** in XSEmu for **`max`** (Series X native 4K), or **Series S** for Series S 1080p.
-   - To explicitly pick **`min`** (Series X 1080p), **`med`** (Series X 1440p), or **`max`** (Series X 4K) in XSEmu, click **Open executable folder** on the runner card, go up one folder into `data\`, open **`preset.txt`** (created automatically on first launch and never overwritten by XSEmu), and uncomment `min`, `med`, or `max`. You can also set a Windows environment variable `VICTORY_PRESET=min|med|max` (or pass `--preset min|med|max` on the CLI).
+1. In XSEmu, open **Runners → Add custom runner**, paste `https://github.com/jackdaxter321/VIctory-daxter-AMD`, and click **Build and install**.
+2. All fork optimizations, renderer ports (`VICTORY_PORT_*`), head-fix stride sweep (`VICTORY_SWEEP_PER_HEAP=1`), 60 FPS unlock, ambient lighting, and pipeline recording (`VICTORY_PIPELINE_BOOK=1`) are built into `victory.exe` by default — you get the same runtime as `scripts\play.ps1` without needing the script. Set `VICTORY_SAFE=1` (or toggle **Safe Mode** in the `F1` menu) to fall back to safe mode.
+3. **Changing presets, FSR 3 Frame Gen, and settings in XSEmu:**
+   - **Easiest way:** press **`F1`** in-game, pick your **Preset** (`min` / `med` / `max`), **FSR 3 Frame Gen**, **FPS Cap**, etc., and select **`[ SAVE AND RESTART ]`**. Settings persist in `{runnerDir}\data\settings.txt` across XSEmu runs.
+   - You can also edit `{runnerDir}\data\preset.txt` (created automatically on first launch) or set `VICTORY_PRESET=min|med|max`. When left on `AUTO`, XSEmu's **Console** setting controls the mode (Series X = `max` 4K, Series S = Series S 1080p).
 4. **Shader & pipeline pre-caching in XSEmu:**
    - XSEmu's UI currently displays *"Pre-caching shaders unsupported"* for all custom GitHub runners (XSEmu only wires its Pre-cache button for built-in curated runners).
-   - To keep gameplay stutter-free anyway, `victory.exe` records drawn pipelines during play and **automatically runs `victory warm --used` before launch** on subsequent runs (takes milliseconds when already cached; set `VICTORY_NO_WARM=1` to skip).
+   - To keep gameplay stutter-free anyway, `victory.exe` records drawn pipelines during play and **automatically runs `victory warm --used` before launch** on subsequent runs (takes milliseconds when already cached; toggle **Auto Warm PSOs** in `F1` or set `VICTORY_NO_WARM=1` to skip).
    - If you also want to pre-translate every shader once ahead of time for the XSEmu runner, open PowerShell in the runner's `bin\` folder (**Open executable folder**) and run:
      ```powershell
      $env:VICTORY_CACHE_DIR = "..\cache"; $env:VICTORY_DATA_DIR = "..\data"

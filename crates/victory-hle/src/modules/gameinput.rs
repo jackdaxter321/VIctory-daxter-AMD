@@ -1484,6 +1484,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             #[cfg(feature = "diagnostics")]
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
@@ -1520,7 +1523,10 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !gta_kbm() || !active {
+            if !gta_kbm()
+                || !active
+                || victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+            {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }

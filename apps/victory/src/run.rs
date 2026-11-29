@@ -62,6 +62,7 @@ pub fn run(
         defaults::ensure_preset_template(&cfg.data_dir);
         // SAFETY: still single-threaded startup before any worker or title threads spawn.
         unsafe {
+            defaults::apply_settings_file(&cfg.data_dir);
             defaults::apply_run_defaults(&cfg.data_dir);
             defaults::apply_preset(preset, console, &cfg.data_dir)
         }
@@ -72,8 +73,9 @@ pub fn run(
         println!("preset         {}", p.name());
     }
     if execute {
+        victory_hle::set_relaunch_hook(victory_hle::modules::lifecycle::restart_self);
         println!(
-            "defaults       safe={} sweep_per_heap={} ports={}{}{}{}{} thin={} ambient={} frame_ms={}",
+            "defaults       safe={} sweep_per_heap={} ports={}{}{}{}{} thin={} ambient={} frame_ms={} fsr_fg={}",
             u8::from(defaults::is_safe_mode()),
             std::env::var("VICTORY_SWEEP_PER_HEAP").unwrap_or_default(),
             std::env::var("VICTORY_PORT_CONSTANTS").unwrap_or_default(),
@@ -84,10 +86,15 @@ pub fn run(
             std::env::var("VICTORY_THIN").unwrap_or_default(),
             std::env::var("VICTORY_AMBIENT").unwrap_or_default(),
             std::env::var("VICTORY_FRAME_INTERVAL_MS").unwrap_or_default(),
+            std::env::var("VICTORY_FSR_FRAMEGEN").unwrap_or_default(),
         );
     }
     if execute && !defaults::is_safe_mode() && !defaults::no_warm() {
         auto_warm_used(&cfg);
+    }
+    victory_hle::fsr_fg::set_search_dirs(cfg.fidelityfx_dir.as_deref(), &cfg.data_dir);
+    if execute && victory_hle::fsr_fg::init_if_asked() {
+        println!("frame gen      AMD FSR 3 (2x) ready");
     }
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
@@ -103,9 +110,14 @@ pub fn run(
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
-        let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
-        )?;
+        let auto_dir = victory_hle::fsr_fg::find_dll_dir("amd_fidelityfx_upscaler_dx12.dll");
+        let dir = cfg
+            .fidelityfx_dir
+            .as_deref()
+            .or(auto_dir.as_deref())
+            .context(
+                "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Place it in <data_dir>/fidelityfx (or set VICTORY_FIDELITYFX_DIR / [paths].fidelityfx_dir).",
+            )?;
         // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
@@ -200,6 +212,8 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let interpose = victory_hle::modules::fidelityfx::Interpose::new(&with_dlls);
+    let tap_ffx = !victory_hle::modules::fidelityfx::serving() && victory_hle::fsr_fg::noting();
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -213,10 +227,20 @@ pub fn run(
         }
     };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        let report = if tap_ffx {
+            dll.bind_imports(&interpose, policy)?
+        } else {
+            dll.bind_imports(&with_dlls, policy)?
+        };
+        show(name, report);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let exe_report = if tap_ffx {
+        image.bind_imports(&interpose, policy)?
+    } else {
+        image.bind_imports(&with_dlls, policy)?
+    };
+    show(&exe_name, exe_report);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

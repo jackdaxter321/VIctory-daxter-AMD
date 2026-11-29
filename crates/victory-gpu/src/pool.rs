@@ -377,6 +377,20 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// The widest free range of the texture blocks right now (excluding resting
+/// pieces and fragmented gaps too small to place a texture without allocating
+/// a new 64 MiB heap block). From VIctory-NVIDIA `a38716d`.
+pub(crate) fn texture_widest_free() -> u64 {
+    lock(&TEXTURES)
+        .blocks
+        .iter()
+        .flatten()
+        .flat_map(|b| b.free.0.values())
+        .copied()
+        .max()
+        .unwrap_or(0)
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]

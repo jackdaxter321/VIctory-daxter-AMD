@@ -678,6 +678,10 @@ fn record_dispatch(
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
+    // Capture host depth + motion vector textures for AMD FSR 3 Frame Generation
+    // before mutating resource pointers.
+    let mut fg_depth: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> = None;
+    let mut fg_motion: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> = None;
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
             continue;
@@ -695,7 +699,7 @@ fn record_dispatch(
             list.texture(r.resource.cast::<Object>(), w)
                 .filter(|&(_, state)| state == w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, actual_state)) = texture else {
             once!(
                 warn,
                 index,
@@ -704,6 +708,11 @@ fn record_dispatch(
             );
             return PARAMETER;
         };
+        if index == 1 {
+            fg_depth = Some((texture.clone(), actual_state));
+        } else if index == 2 {
+            fg_motion = Some((texture.clone(), actual_state));
+        }
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));
         let needed = minimum_extent(
@@ -735,6 +744,22 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if let (Some((depth, d_state)), Some((motion, m_state))) = (fg_depth, fg_motion) {
+            let s = dispatch.settings;
+            let frame_ms = f32::from_bits(s[2]);
+            let camera = victory_gpu::fsr_fg::Camera {
+                render: dispatch.render_size,
+                output: output_size,
+                jitter: dispatch.jitter,
+                motion_scale: dispatch.motion_scale,
+                near: f32::from_bits(s[5]),
+                far: f32::from_bits(s[6]),
+                fov_y: f32::from_bits(s[7]),
+                reset: (s[4] & 0xff) != 0,
+                flags: ctx.creation.description.flags,
+            };
+            victory_gpu::fsr_fg::note_upscale(depth, d_state, motion, m_state, camera, frame_ms);
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -761,6 +786,185 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ffxDispatch),
             hle_export!(ffxQuery),
         ],
+    }
+}
+
+/// Passive import tap around the title's own `amd_fidelityfx_loader_xbox.dll`.
+///
+/// Used when AMD FSR 3 Frame Generation (`VICTORY_FSR_FRAMEGEN=1`) is enabled
+/// without replacing the title's console upscaler (`-Fsr4K`): every call passes
+/// straight through to the title's DLL, while `ffxCreateContext` and
+/// `ffxDispatch` hand the host depth/motion textures and camera parameters to
+/// `victory_gpu::fsr_fg`.
+pub struct Interpose<'a, R> {
+    inner: &'a R,
+}
+
+impl<'a, R> Interpose<'a, R> {
+    pub fn new(inner: &'a R) -> Self {
+        Self { inner }
+    }
+}
+
+static REAL_CREATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAL_DESTROY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAL_DISPATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static INTERPOSE_CONTEXTS: Mutex<BTreeMap<usize, (u32, [u32; 2])>> = Mutex::new(BTreeMap::new());
+
+extern "C" fn interpose_create(
+    context: *mut *mut c_void,
+    desc: *mut Header,
+    memory: *const c_void,
+) -> u32 {
+    let real = REAL_CREATE.load(std::sync::atomic::Ordering::Acquire);
+    if real == 0 {
+        return NO_PROVIDER;
+    }
+    let meta = if !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE {
+        // SAFETY: `kind == CREATE_UPSCALE` identifies a `CreateUpscale` descriptor.
+        let up = unsafe { desc.cast::<CreateUpscale>().read() };
+        Some((up.flags, up.max_output))
+    } else {
+        None
+    };
+    // SAFETY: `real` is the title DLL's `ffxCreateContext` export.
+    let f: Create = unsafe { std::mem::transmute(real) };
+    let code = unsafe { f(context, desc, memory) };
+    if code == OK
+        && !context.is_null()
+        && let Some(meta) = meta
+    {
+        // SAFETY: `ffxCreateContext` succeeded and wrote the opaque handle.
+        let handle = unsafe { *context } as usize;
+        INTERPOSE_CONTEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, meta);
+    }
+    code
+}
+
+extern "C" fn interpose_destroy(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    let real = REAL_DESTROY.load(std::sync::atomic::Ordering::Acquire);
+    if real == 0 {
+        return NO_PROVIDER;
+    }
+    if !context.is_null() {
+        // SAFETY: title's opaque context pointer slot.
+        let handle = unsafe { *context } as usize;
+        INTERPOSE_CONTEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+    }
+    // SAFETY: `real` is the title DLL's `ffxDestroyContext` export.
+    let f: Destroy = unsafe { std::mem::transmute(real) };
+    unsafe { f(context, memory) }
+}
+
+extern "C" fn interpose_dispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let real = REAL_DISPATCH.load(std::sync::atomic::Ordering::Acquire);
+    if real == 0 {
+        return NO_PROVIDER;
+    }
+    // SAFETY: `real` is the title DLL's `ffxDispatch` export.
+    let f: Call = unsafe { std::mem::transmute(real) };
+    let code = unsafe { f(context, desc) };
+    if code == OK && !context.is_null() && !desc.is_null() {
+        // SAFETY: title passed a valid FidelityFX descriptor header.
+        if unsafe { (*desc).kind } == DISPATCH_UPSCALE {
+            // SAFETY: `kind == DISPATCH_UPSCALE` identifies a `DispatchUpscale`.
+            let dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+            let handle = unsafe { *context } as usize;
+            let meta = INTERPOSE_CONTEXTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&handle)
+                .copied();
+            let (flags, max_output) = meta.unwrap_or((0, dispatch.upscale_size));
+            let output_size = if dispatch.upscale_size == [0, 0] {
+                max_output
+            } else {
+                dispatch.upscale_size
+            };
+            let depth_res = dispatch.resources[1];
+            let motion_res = dispatch.resources[2];
+            if !depth_res.resource.is_null() && !motion_res.resource.is_null() {
+                let depth = victory_gpu::external::host_texture(depth_res.resource.cast::<Object>());
+                let motion = victory_gpu::external::host_texture(motion_res.resource.cast::<Object>());
+                if let (Some(depth), Some(motion)) = (depth, motion) {
+                    let s = dispatch.settings;
+                    let frame_ms = f32::from_bits(s[2]);
+                    let camera = victory_gpu::fsr_fg::Camera {
+                        render: dispatch.render_size,
+                        output: output_size,
+                        jitter: dispatch.jitter,
+                        motion_scale: dispatch.motion_scale,
+                        near: f32::from_bits(s[5]),
+                        far: f32::from_bits(s[6]),
+                        fov_y: f32::from_bits(s[7]),
+                        reset: (s[4] & 0xff) != 0,
+                        flags,
+                    };
+                    victory_gpu::fsr_fg::note_upscale(
+                        depth,
+                        host_state(depth_res.state).unwrap_or(0),
+                        motion,
+                        host_state(motion_res.state).unwrap_or(0),
+                        camera,
+                        frame_ms,
+                    );
+                    once!(
+                        info,
+                        render = ?dispatch.render_size,
+                        output = ?output_size,
+                        "FidelityFX interpose: tapped title upscaler for AMD FSR 3 Frame Generation"
+                    );
+                }
+            }
+        }
+    }
+    code
+}
+
+impl<R: victory_loader::ImportResolver> victory_loader::ImportResolver for Interpose<'_, R> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use std::sync::atomic::Ordering;
+        use victory_loader::{Provenance, Resolution};
+
+        let resolved = self.inner.resolve(dll, symbol);
+        let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = resolved
+        else {
+            return resolved;
+        };
+        if !dll.eq_ignore_ascii_case("amd_fidelityfx_loader_xbox.dll") {
+            return resolved;
+        }
+        let victory_pe::ImportSymbol::Name { name, .. } = symbol else {
+            return resolved;
+        };
+        let replacement = match name.as_str() {
+            "ffxCreateContext" => {
+                REAL_CREATE.store(address, Ordering::Release);
+                interpose_create as *const () as usize
+            }
+            "ffxDestroyContext" => {
+                REAL_DESTROY.store(address, Ordering::Release);
+                interpose_destroy as *const () as usize
+            }
+            "ffxDispatch" => {
+                REAL_DISPATCH.store(address, Ordering::Release);
+                interpose_dispatch as *const () as usize
+            }
+            _ => return resolved,
+        };
+        Resolution::Found {
+            address: replacement,
+            provenance: Provenance::Title,
+        }
     }
 }
 

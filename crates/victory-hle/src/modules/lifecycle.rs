@@ -366,7 +366,50 @@ const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    relaunch_inner(args, false);
+}
+
+/// Cleanly suspends the title, flushes caches, and relaunches `victory` with
+/// fresh runtime environment variables so newly saved `F1` settings take effect.
+pub fn restart_self() {
+    let args = strip_preset_arg(std::env::args_os().skip(1).collect());
+    end_title("settings restart", Box::new(move || relaunch_inner(args, true)));
+}
+
+fn strip_preset_arg(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let s = arg.to_string_lossy();
+        if s == "--preset" {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with("--preset=") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+fn relaunch_inner(args: Vec<std::ffi::OsString>, clear_runtime_env: bool) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    const KEEP_ENV: &[&str] = &[
+        "VICTORY_CONFIG",
+        "VICTORY_DATA_DIR",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_GAME_DIR",
+        "VICTORY_FIDELITYFX_DIR",
+        "VICTORY_SKIP_CPU_CHECK",
+        "VICTORY_WINDOW_MAX",
+        "VICTORY_FULLSCREEN",
+        RELAUNCHED_FROM,
+    ];
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -383,13 +426,23 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        if clear_runtime_env {
+            for (key, _) in std::env::vars_os() {
+                if let Some(k) = key.to_str()
+                    && k.starts_with("VICTORY_")
+                    && !KEEP_ENV.contains(&k)
+                {
+                    command.env_remove(k);
+                }
+            }
+        }
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
         command.spawn()
     });
     match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
+        Ok(child) => tracing::info!(pid = child.id(), ?args, clear_runtime_env, "relaunched"),
         Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
     }
 }

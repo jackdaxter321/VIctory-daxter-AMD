@@ -4337,6 +4337,7 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+mod menu;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -10138,6 +10139,7 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    menu: menu::Menu,
     display_mode: DisplayMode,
     display_keys: DisplayKeys,
 }
@@ -10202,6 +10204,7 @@ impl Presenter {
             // references remain alive across exclusive fullscreen / ResizeBuffers transitions,
             // while keeping every idle list CLOSED as expected by the next `copy.reset()`.
             settle_now(WHY_SYNC);
+            crate::fsr_fg::resizing();
             self.copy.reset();
             self.copy.close();
             for (list, _) in &self.ahead {
@@ -10745,6 +10748,7 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            crate::fsr_fg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -10918,6 +10922,7 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10938,6 +10943,15 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            crate::fsr_fg::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [width, height],
+                format,
+                (texture, state.0 as u32),
+                composed,
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -11006,9 +11020,12 @@ impl Host {
                 Flags: SWAP_CHAIN_FLAGS.0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = match crate::fsr_fg::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                Some(fg_chain) => fg_chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             // Disable DXGI's automatic Alt+Enter so our thread-safe hotkey handler
             // drains GPU work cleanly before toggling exclusive/borderless fullscreen.
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
@@ -11018,7 +11035,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                "presenting to a window (F11: Borderless, F10/Alt+Enter: Exclusive, F9: Cycle, F8: FPS Overlay, F3: HUD)"
+                "presenting to a window (F1: Settings, F11: Borderless, F10/Alt+Enter: Exclusive, F9: Cycle, F8: FPS Overlay, F3: HUD)"
             );
             self.log_video_memory("right after the swap chain is made");
             let mut made = Presenter {
@@ -11032,6 +11049,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                menu: menu::Menu::new(),
                 display_mode: DisplayMode::Windowed,
                 display_keys: DisplayKeys::default(),
             };

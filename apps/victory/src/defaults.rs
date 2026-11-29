@@ -142,6 +142,67 @@ const FAST_RUN_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_STORE_BESIDE", "1"),
 ];
 
+/// Applies saved key=value overrides from `<data_dir>/settings.txt` (managed by
+/// the in-game `F1` settings menu) and records `VICTORY_SETTINGS_FILE` so the
+/// menu saves back to the exact same path.
+///
+/// Precedence: explicit process environment > `settings.txt` > `preset.txt` >
+/// built-in fork defaults.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn apply_settings_file(data_dir: &Path) {
+    let path = data_dir.join("settings.txt");
+    if std::env::var_os("VICTORY_SETTINGS_FILE").is_none_or(|v| v.is_empty()) {
+        // SAFETY: startup invariant upheld by caller.
+        unsafe { std::env::set_var("VICTORY_SETTINGS_FILE", &path) };
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for (key, value) in parse_settings_file(&text) {
+        if !value.is_empty() {
+            // SAFETY: startup invariant upheld by caller.
+            unsafe { set_default(key, value) };
+        }
+    }
+}
+
+/// Parses `KEY=VALUE` lines from `settings.txt`, ignoring comments, blank
+/// lines, non-`VICTORY_` keys, and path/internal variables.
+fn parse_settings_file(text: &str) -> Vec<(&str, &str)> {
+    const FORBIDDEN: &[&str] = &[
+        "VICTORY_CONFIG",
+        "VICTORY_DATA_DIR",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_GAME_DIR",
+        "VICTORY_SETTINGS_FILE",
+        "VICTORY_RELAUNCHED_FROM",
+    ];
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if !key.starts_with("VICTORY_")
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || FORBIDDEN.contains(&key)
+        {
+            continue;
+        }
+        out.push((key, value));
+    }
+    out
+}
+
 /// Applies all runtime defaults for `victory run --execute`.
 ///
 /// # Safety
@@ -161,6 +222,15 @@ pub unsafe fn apply_run_defaults(data_dir: &Path) {
             // SAFETY: startup invariant upheld by caller.
             unsafe { std::env::set_var("VICTORY_WRITE_SITES", path) };
         }
+    }
+    // AMD FSR 3 Frame Generation needs the title's FidelityFX upscaler dispatch
+    // for depth + motion vectors. When FSR 3 FG is requested without `-Fsr4K`
+    // and without an explicit upscaler override, ask GTA 6 to use FidelityFX (7).
+    if std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+        && std::env::var_os("VICTORY_FSR_4K").is_none_or(|v| v.is_empty())
+    {
+        // SAFETY: startup invariant upheld by caller.
+        unsafe { set_default("VICTORY_UPSCALER", "7") };
     }
 }
 
@@ -291,5 +361,27 @@ mod tests {
         assert_eq!(Preset::Min.output(), Some("1920x1080"));
         assert_eq!(Preset::Med.output(), Some("2560x1440"));
         assert_eq!(Preset::Max.output(), None);
+    }
+
+    #[test]
+    fn settings_file_parser_filters_comments_and_forbidden_keys() {
+        let text = "\
+# comment
+VICTORY_PRESET=med
+VICTORY_FSR_FRAMEGEN=1
+VICTORY_FRAME_INTERVAL_MS=0
+VICTORY_CONFIG=C:\\evil.toml
+VICTORY_DATA_DIR=C:\\evil
+OTHER_KEY=1
+MALFORMED_LINE
+";
+        assert_eq!(
+            parse_settings_file(text),
+            vec![
+                ("VICTORY_PRESET", "med"),
+                ("VICTORY_FSR_FRAMEGEN", "1"),
+                ("VICTORY_FRAME_INTERVAL_MS", "0"),
+            ]
+        );
     }
 }

@@ -43,6 +43,8 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+pub mod fsr_fg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -118,6 +120,28 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::{emergency_reclaim, handle_window_message, on_failure};
+
+/// True while the in-game `F1` settings menu is open; checked by `gameinput`
+/// to suppress keyboard/stand-in input from leaking into the title.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+static RELAUNCH_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers the title-restart callback invoked by `[ SAVE AND RESTART ]` in
+/// the in-game `F1` settings menu.
+#[cfg(windows)]
+pub fn set_relaunch_hook(hook: fn()) {
+    let _ = RELAUNCH_HOOK.set(hook);
+}
+
+#[cfg(windows)]
+pub(crate) fn trigger_relaunch() {
+    if let Some(hook) = RELAUNCH_HOOK.get() {
+        hook();
+    }
+}
 #[cfg(windows)]
 pub use hot::is_page_zero;
 #[cfg(windows)]

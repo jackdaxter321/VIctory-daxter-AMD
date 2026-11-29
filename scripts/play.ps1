@@ -6,6 +6,7 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX at 3840x2160 (quality, balanced or performance): FSR 4.1.2 where AMD's SDK offers it for the card, FSR 3.1 otherwise
+# -FsrFrameGen  AMD FSR 3 Frame Generation (2x) via signed FidelityFX SDK 2.x DLLs (amd_fidelityfx_loader_dx12.dll + amd_fidelityfx_framegeneration_dx12.dll)
 # -Build        target\release (default, LTO, fastest) or target\diag (diagnostics)
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -NoWarm       skip automatic `victory warm --used` PSO pre-warming before launch
@@ -17,6 +18,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [switch]$FsrFrameGen,
     [ValidateSet('release', 'diag')][string]$Build = 'release',
     [switch]$NoWarm,
     [hashtable]$More = @{}
@@ -98,6 +100,9 @@ if ($Fsr4K) {
     $console = 'series-x'
     $settings.Remove('VICTORY_OUTPUT')
     $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant()
+}
+if ($FsrFrameGen) {
+    $settings.VICTORY_FSR_FRAMEGEN = '1'
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 

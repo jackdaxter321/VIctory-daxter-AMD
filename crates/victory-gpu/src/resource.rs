@@ -1815,8 +1815,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let within = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                < budget / 100 * room_percent();
+            // Over budget, require a usable free range that exists right now
+            // so fragmented/resting pool bytes don't trigger new 64 MiB blocks.
+            within && (used < budget || crate::pool::texture_widest_free() >= 64 * 1024)
         }
         None => filled < WITHOUT_BUDGET,
     }

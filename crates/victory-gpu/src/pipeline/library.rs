@@ -772,14 +772,14 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
-/// True when this run started with a populated `early-pipelines.txt` from a
-/// prior session (warm cache). False on a fresh/cold cache such as a first
-/// launch in XSEmu.
+/// True when this run started with a well-populated `early-pipelines.txt` from
+/// a full prior gameplay session (warm cache). A fresh/cold cache or a short
+/// menu-only run (such as early launches in XSEmu) stays below the threshold.
 pub(crate) fn started_warm() -> bool {
     static WARM: OnceLock<bool> = OnceLock::new();
     *WARM.get_or_init(|| {
         drop(used());
-        INITIAL_EARLY.load(Ordering::Relaxed) >= 100
+        INITIAL_EARLY.load(Ordering::Relaxed) >= 1500
     })
 }
 

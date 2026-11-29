@@ -475,11 +475,14 @@ fn wait(p: &Pending, frame: u64) {
     let screen = (p.screen || p.bake) && screens_first();
     let mut budget = if screen { screen_budget() } else { wait_budget() };
     // Port #14B's 8 ms traversal wait cap prevents driving freezes on a warm
-    // cache, but on a fresh/cold cache (e.g. first run in XSEmu) or for
-    // one-shot character/decoration bakes it would drop cold head/face PSOs.
+    // cache, but on a cold/un-precompiled shader cache (e.g. XSEmu without
+    // pre-translated shaders) or for one-shot character/decoration bakes it
+    // would drop cold head/face PSOs (leaving floating eyeballs/mouths).
+    let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    let cold_shaders = shader_misses > 50 && shader_hits < shader_misses.saturating_mul(4);
     if !p.bake
         && crate::live::world_settled()
-        && (super::library::started_warm() || world_wait_explicit())
+        && ((super::library::started_warm() && !cold_shaders) || world_wait_explicit())
     {
         let cap = world_wait_budget();
         if screen {

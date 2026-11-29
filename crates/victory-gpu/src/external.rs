@@ -14,6 +14,11 @@ pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())
 }
 
+/// Returns the host D3D12 resource backing a title texture without mutating state.
+pub fn host_texture(resource: This) -> Option<ID3D12Resource> {
+    crate::resource::host_resource(resource).cloned()
+}
+
 /// The active host list for one synchronous external recording call.
 pub struct Recording<'a>(&'a crate::host::HostList);
 

@@ -98,8 +98,18 @@ fn current_mode() -> Mode {
     Mode::from_u8(current_mode_cell().load(Ordering::Relaxed))
 }
 
+/// Current overlay mode as `0` (Off), `1` (Compact FPS), or `2` (Full HUD).
+pub(super) fn mode_u8() -> u8 {
+    current_mode_cell().load(Ordering::Relaxed)
+}
+
+/// Live-switches the overlay mode (`0` = Off, `1` = Compact FPS, `2` = Full HUD).
+pub(super) fn set_mode_u8(mode: u8) {
+    current_mode_cell().store(Mode::from_u8(mode) as u8, Ordering::Relaxed);
+}
+
 /// Returns true if our process owns the foreground window.
-fn window_focused() -> bool {
+pub(super) fn window_focused() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
@@ -145,7 +155,7 @@ fn poll_mode_keys() -> bool {
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
+pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -189,6 +199,16 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        b'[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        b']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        b'<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        b'>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        b'+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
+        b',' => [0, 0, 0, 0, 0b00100, 0b00100, 0b01000],
+        b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
+        b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
@@ -200,12 +220,12 @@ const fn size(scale: u32) -> (u32, u32) {
 }
 
 /// Integer scale for the swap-chain height: 1x up to 1440p, 2x at 4K.
-fn scale(height: u32) -> u32 {
+pub(super) fn scale(height: u32) -> u32 {
     if height >= 1800 { 2 } else { 1 }
 }
 
 /// Bytes per pixel for a supported swap-chain format.
-fn bpp(format: DXGI_FORMAT) -> Option<usize> {
+pub(super) fn bpp(format: DXGI_FORMAT) -> Option<usize> {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
         DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
@@ -227,7 +247,7 @@ fn f32_to_f16(v: f32) -> u16 {
 }
 
 /// Encodes an RGB colour into `dst` (length == `bpp(format)`).
-fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
+pub(super) fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
         DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
@@ -253,19 +273,19 @@ fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     }
 }
 
-/// Simple RGB software canvas in logical coordinates (`BASE_W x BASE_H`).
-struct Canvas {
-    w: usize,
-    h: usize,
+/// Simple RGB software canvas in logical coordinates.
+pub(super) struct Canvas {
+    pub(super) w: usize,
+    pub(super) h: usize,
     rgb: Vec<[u8; 3]>,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
+    pub(super) fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
         Canvas { w: w as usize, h: h as usize, rgb: vec![fill; (w * h) as usize] }
     }
 
-    fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
+    pub(super) fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
         let x1 = (x + w).min(self.w as u32) as usize;
         let y1 = (y + h).min(self.h as u32) as usize;
         for yy in (y as usize).min(y1)..y1 {
@@ -273,7 +293,7 @@ impl Canvas {
         }
     }
 
-    fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
+    pub(super) fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
         if w == 0 || h == 0 {
             return;
         }
@@ -285,7 +305,7 @@ impl Canvas {
 
     /// Draws `text` at `(x, y)` with integer glyph pixel size `px` (`2` => 10x14).
     /// Returns the ending `x` coordinate.
-    fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
+    pub(super) fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
         let step = (GLYPH.0 + 1) * px;
         for ch in text.bytes() {
             let bits = glyph(ch.to_ascii_uppercase());
@@ -316,7 +336,7 @@ impl Canvas {
     }
 
     /// Packs the logical canvas scaled by `scale` into swap-chain bytes.
-    fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
+    pub(super) fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
         let bytes = bpp(format).unwrap_or(4);
         let s = scale as usize;
         let out_h = self.h * s;
