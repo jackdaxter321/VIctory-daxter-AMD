@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::{Console, Unimplemented};
+use crate::{Console, Unimplemented, defaults};
 
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
@@ -46,6 +46,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Console,
+    preset: Option<defaults::Preset>,
 ) -> Result<()> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
@@ -57,6 +58,22 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    let (console, active_preset) = if execute {
+        defaults::ensure_preset_template(&cfg.data_dir);
+        // SAFETY: still single-threaded startup before any worker or title threads spawn.
+        unsafe {
+            defaults::apply_run_defaults(&cfg.data_dir);
+            defaults::apply_preset(preset, console, &cfg.data_dir)
+        }
+    } else {
+        (console, preset)
+    };
+    if let Some(p) = active_preset {
+        println!("preset         {}", p.name());
+    }
+    if execute && !defaults::is_safe_mode() && !defaults::no_warm() {
+        auto_warm_used(&cfg);
+    }
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
@@ -642,7 +659,39 @@ mod cpu_check_tests {
     }
 }
 
+/// Runs `victory warm --used` in an isolated child process before launching
+/// the title whenever a prior run has recorded drawn pipelines. Keeping it
+/// out-of-process guarantees zero D3D12/OnceLock state or warm-up memory leaks
+/// into the title process.
+#[cfg(windows)]
+fn auto_warm_used(cfg: &victory_core::Config) {
+    let pipelines = cfg.cache_dir.join("pipelines");
+    let has_book = std::fs::metadata(pipelines.join("known-pipelines.bin"))
+        .is_ok_and(|m| m.len() > 0);
+    let has_early = std::fs::metadata(pipelines.join("early-pipelines.txt"))
+        .is_ok_and(|m| m.len() > 0);
+    if !has_book || !has_early {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    println!("Checking PSO cache (victory warm --used)...");
+    match std::process::Command::new(exe).args(["warm", "--used"]).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("VIctory: auto warm --used exited with {status}; continuing launch"),
+        Err(e) => eprintln!("VIctory: auto warm --used failed ({e}); continuing launch"),
+    }
+}
+
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
+pub fn run(
+    _: &Path,
+    _: Unimplemented,
+    _: bool,
+    _: bool,
+    _: Console,
+    _: Option<defaults::Preset>,
+) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }

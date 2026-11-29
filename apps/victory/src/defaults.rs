@@ -1,0 +1,295 @@
+//! Fork runtime defaults and preset resolution.
+//!
+//! When `victory.exe` is launched directly (for example as an XSEmu custom
+//! runner, without `scripts/play.ps1`), it still applies this fork's tested
+//! visual fixes (such as `VICTORY_SWEEP_PER_HEAP=1`), renderer ports, memory
+//! caps, 60 FPS clock, and pipeline book recording by default.
+//!
+//! Every default respects explicit environment overrides: any variable already
+//! present in the process environment is left untouched. Set `VICTORY_SAFE=1`
+//! to disable the newer/experimental performance paths (matching `play.ps1 -Safe`).
+
+use std::path::Path;
+
+use clap::ValueEnum;
+
+use crate::Console;
+
+/// Visual / output resolution preset (`min` = 1080p, `med` = 1440p, `max` = native 4K),
+/// all using the Xbox Series X visual profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Preset {
+    Min,
+    Med,
+    Max,
+}
+
+impl Preset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "min" | "1080p" | "1920x1080" => Some(Self::Min),
+            "med" | "medium" | "1440p" | "2560x1440" => Some(Self::Med),
+            "max" | "4k" | "2160p" | "3840x2160" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Min => "min (Series X 1920x1080)",
+            Self::Med => "med (Series X 2560x1440)",
+            Self::Max => "max (Series X native 4K)",
+        }
+    }
+
+    pub const fn output(self) -> Option<&'static str> {
+        match self {
+            Self::Min => Some("1920x1080"),
+            Self::Med => Some("2560x1440"),
+            Self::Max => None,
+        }
+    }
+}
+
+/// True when `VICTORY_SAFE=1` is set in the environment.
+pub fn is_safe_mode() -> bool {
+    std::env::var_os("VICTORY_SAFE").is_some_and(|v| v == "1")
+}
+
+/// True when `VICTORY_NO_WARM=1` is set in the environment.
+pub fn no_warm() -> bool {
+    std::env::var_os("VICTORY_NO_WARM").is_some_and(|v| v == "1")
+}
+
+/// Shader-translation defaults shared across `run`, `shaders`, and `warm` so
+/// precompiled DXIL shaders and pipeline fingerprints always match.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn apply_shader_defaults() {
+    if !is_safe_mode() {
+        // SAFETY: forwarded to caller's startup invariant.
+        unsafe { set_default("VICTORY_PORT_CBV", "1") };
+    }
+}
+
+/// Base defaults always applied for `victory run --execute` (visual fixes,
+/// head-fix stride sweep, residency/VRAM budgets, 60 FPS unlock, trigger
+/// rumble, balanced 8C/16T thread counts, pipeline recording).
+const BASE_RUN_DEFAULTS: &[(&str, &str)] = &[
+    // Visual & pipeline stability flags
+    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_RELAY", "2"),
+    ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_CARD_REHASH_RUNS", "1"),
+    ("VICTORY_JOIN_COPIES", "1"),
+    ("VICTORY_INDIRECT_WINDOW", "1"),
+    ("VICTORY_RELAY_COPY", "1"),
+    ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_INDIRECT_BATCH", "2"),
+    ("VICTORY_MAP_THREADS", "1"),
+    ("VICTORY_TITLE_PRIORITIES", "0"),
+    ("VICTORY_CARD_AWAKE", "1"),
+    ("VICTORY_SHOW_AFTER", "1"),
+    ("VICTORY_AMBIENT", "0.8"),
+    // Memory / CPU / ReBAR optimizations + head-fix per-heap stride sweep
+    ("VICTORY_RESIDENCY", "1"),
+    ("VICTORY_ZERO_TRIM", "1"),
+    ("VICTORY_WINDOW_BUDGET_MB", "2048"),
+    ("VICTORY_CARD_BUFFERS_MB", "1536"),
+    ("VICTORY_DSTORAGE_STAGING_MB", "256"),
+    ("VICTORY_SWEEP_PER_HEAP", "1"),
+    ("VICTORY_XMA_REFILL", "1"),
+    ("VICTORY_WIDE_SPIN", "0"),
+    ("VICTORY_LAND_SPIN", "0"),
+    ("VICTORY_BURY_LAG", "24"),
+    ("VICTORY_GUARD_HOT", "50"),
+    ("VICTORY_GUARD_REST", "10000"),
+    // Unlock 60 FPS cap (title clock stays 1.00x)
+    ("VICTORY_FRAME_INTERVAL_MS", "16.667"),
+    // Screen-blended trigger-to-body rumble for PS4/DS4Windows pads
+    ("VICTORY_TRIGGER_RUMBLE", "1.4"),
+    ("VICTORY_TRIGGER_RUMBLE_MIX", "screen"),
+    // Balanced thread pools for 8C/16T CPUs
+    ("VICTORY_THIN_THREADS", "6"),
+    ("VICTORY_WIDE_THREADS", "6"),
+    ("VICTORY_LAND_THREADS", "4"),
+    ("VICTORY_UNDER_THREADS", "4"),
+    ("VICTORY_VIEW_THREADS", "4"),
+    // Record created pipelines so `warm --used` eliminates traversal stutters
+    ("VICTORY_PIPELINE_BOOK", "1"),
+];
+
+/// Faster renderer-port defaults applied for `victory run --execute` unless
+/// `VICTORY_SAFE=1` is set.
+const FAST_RUN_DEFAULTS: &[(&str, &str)] = &[
+    ("VICTORY_WINDOWS_BAR_MB", "2048"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ("VICTORY_THIN", "1"),
+    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_REFRESH_FRONT", "1"),
+    ("VICTORY_UPLOAD_AHEAD", "1"),
+    ("VICTORY_JOIN_BARRIERS", "1"),
+    ("VICTORY_RELAY_KEEP_SNAPS", "1"),
+    ("VICTORY_UP_QUEUE", "auto"),
+    ("VICTORY_PORT_CONSTANTS", "1"),
+    ("VICTORY_PORT_DESCRIPTORS", "1"),
+    ("VICTORY_PORT_CBV", "1"),
+    ("VICTORY_PORT_GUARD", "1"),
+    ("VICTORY_PORT_JOURNAL", "1"),
+    ("VICTORY_PORT_HIGH_MB", "1024"),
+    ("VICTORY_COPY_BESIDE", "1"),
+    ("VICTORY_STORE_BESIDE", "1"),
+];
+
+/// Applies all runtime defaults for `victory run --execute`.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn apply_run_defaults(data_dir: &Path) {
+    for &(key, value) in BASE_RUN_DEFAULTS {
+        // SAFETY: startup invariant upheld by caller.
+        unsafe { set_default(key, value) };
+    }
+    if !is_safe_mode() {
+        for &(key, value) in FAST_RUN_DEFAULTS {
+            // SAFETY: startup invariant upheld by caller.
+            unsafe { set_default(key, value) };
+        }
+        if std::env::var_os("VICTORY_WRITE_SITES").is_none() {
+            let path = data_dir.join("write-sites.txt");
+            // SAFETY: startup invariant upheld by caller.
+            unsafe { std::env::set_var("VICTORY_WRITE_SITES", path) };
+        }
+    }
+}
+
+/// Writes a commented `preset.txt` template into `data_dir` if one does not
+/// exist yet, so XSEmu users can easily switch between `min`, `med`, and `max`
+/// without touching `victory.toml` (which XSEmu overwrites on every launch).
+pub fn ensure_preset_template(data_dir: &Path) {
+    if victory_core::ensure_outside_repo(data_dir).is_err() {
+        return;
+    }
+    let path = data_dir.join("preset.txt");
+    if path.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+    const TEMPLATE: &str = "\
+# VIctory-daxter-AMD visual preset (used when --preset and VICTORY_PRESET are unset).\n\
+# Uncomment ONE line below to choose a Series X resolution preset (persists across XSEmu runs):\n\
+#   min   = Series X visuals at 1920x1080 (highest FPS)\n\
+#   med   = Series X visuals at 2560x1440 (balanced)\n\
+#   max   = Series X native 4K 3840x2160 (highest quality)\n\
+#\n\
+# Leave all lines commented to follow XSEmu's Console setting (Series X = max, Series S = Series S).\n\
+#min\n\
+#med\n\
+#max\n";
+    let _ = std::fs::write(path, TEMPLATE);
+}
+
+/// Reads a preset from `preset.txt` inside `data_dir` (e.g. XSEmu's
+/// `{runnerDir}/data/preset.txt`), ignoring blank lines and `#` comments.
+pub fn read_preset_file(data_dir: &Path) -> Option<Preset> {
+    let text = std::fs::read_to_string(data_dir.join("preset.txt")).ok()?;
+    parse_preset_file(&text)
+}
+
+fn parse_preset_file(text: &str) -> Option<Preset> {
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(preset) = Preset::parse(trimmed) {
+            return Some(preset);
+        }
+        eprintln!(
+            "VIctory: ignoring unknown preset {trimmed:?} in preset.txt (expected min, med, or max)"
+        );
+        return None;
+    }
+    None
+}
+
+/// Resolves the active preset (`--preset` > `VICTORY_PRESET` > `<data_dir>/preset.txt`)
+/// and applies its `VICTORY_OUTPUT` and `Console` choice.
+///
+/// When no preset is requested, `console` is kept as passed on the command line
+/// (so `--console series-x` runs native 4K `max`, and `--console series-s`
+/// honors XSEmu's Series S toggle).
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn apply_preset(
+    cli_preset: Option<Preset>,
+    console: Console,
+    data_dir: &Path,
+) -> (Console, Option<Preset>) {
+    let preset = cli_preset
+        .or_else(|| {
+            let raw = std::env::var("VICTORY_PRESET").ok()?;
+            let parsed = Preset::parse(&raw);
+            if parsed.is_none() && !raw.trim().is_empty() {
+                eprintln!(
+                    "VIctory: ignoring VICTORY_PRESET={raw:?} (expected min, med, or max)"
+                );
+            }
+            parsed
+        })
+        .or_else(|| read_preset_file(data_dir));
+
+    let Some(preset) = preset else {
+        return (console, None);
+    };
+
+    // Presets always target Series X visuals at the chosen output resolution.
+    let has_fsr = std::env::var_os("VICTORY_FSR_4K").is_some_and(|v| !v.is_empty());
+    if !has_fsr && let Some(output) = preset.output() {
+        // SAFETY: startup invariant upheld by caller.
+        unsafe { set_default("VICTORY_OUTPUT", output) };
+    }
+    (Console::SeriesX, Some(preset))
+}
+
+unsafe fn set_default(key: &str, value: &str) {
+    if std::env::var_os(key).is_none() {
+        // SAFETY: caller guarantees single-threaded startup before workers spawn.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_parsing_accepts_names_and_resolutions() {
+        assert_eq!(Preset::parse("min"), Some(Preset::Min));
+        assert_eq!(Preset::parse("  MED "), Some(Preset::Med));
+        assert_eq!(Preset::parse("Max"), Some(Preset::Max));
+        assert_eq!(Preset::parse("1080p"), Some(Preset::Min));
+        assert_eq!(Preset::parse("1440p"), Some(Preset::Med));
+        assert_eq!(Preset::parse("4k"), Some(Preset::Max));
+        assert_eq!(Preset::parse("ultra"), None);
+    }
+
+    #[test]
+    fn preset_file_ignores_comments_and_blank_lines() {
+        let text = "\n# Set to min (1080p), med (1440p), or max (4K)\n  med  # balanced\n";
+        assert_eq!(parse_preset_file(text), Some(Preset::Med));
+        assert_eq!(parse_preset_file("# only a comment\n\n"), None);
+        assert_eq!(parse_preset_file("invalid"), None);
+    }
+
+    #[test]
+    fn preset_outputs_match_play_ps1() {
+        assert_eq!(Preset::Min.output(), Some("1920x1080"));
+        assert_eq!(Preset::Med.output(), Some("2560x1440"));
+        assert_eq!(Preset::Max.output(), None);
+    }
+}

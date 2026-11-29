@@ -252,9 +252,12 @@ extern "system" fn window_proc(
     if victory_gpu::handle_window_message(hwnd as isize, message, wparam, lparam) {
         return 0;
     }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window or taskbar menu) or a
+    // launcher stop request (XSEmu sends WM_CLOSE to custom runners); a
+    // console title never sees either.
+    if message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+    {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -413,9 +416,12 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Compiled host pipelines kept for the next run.
+    // Compiled host pipelines and recorded pipeline book kept for the next run.
     #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
+    {
+        victory_gpu::pipeline::known::flush();
+        victory_gpu::pipeline::save_pipeline_cache();
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod defaults;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -160,6 +161,10 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// Visual/output preset (`min` 1080p, `med` 1440p, `max` 4K; Series X
+        /// visuals). Also read from `VICTORY_PRESET` or `<data_dir>/preset.txt`.
+        #[arg(long, value_enum)]
+        preset: Option<defaults::Preset>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -193,13 +198,18 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
-    victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
+        victory_core::logging::init("info");
         return Ok(());
     }
     let cli = Cli::parse();
+    let default_log = match &cli.command {
+        Command::Run { execute: true, .. } if !cfg!(feature = "diagnostics") => "warn",
+        _ => "info",
+    };
+    victory_core::logging::init(default_log);
     match cli.command {
         Command::Inspect {
             file,
@@ -239,19 +249,28 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs, wave)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs, list } => {
+            // SAFETY: single-threaded startup before shader worker threads spawn.
+            unsafe { defaults::apply_shader_defaults() };
+            translate::precompile(paths, jobs, list)
+        }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these } => {
+            // SAFETY: single-threaded startup before warm worker processes spawn.
+            unsafe { defaults::apply_shader_defaults() };
+            warm::run(jobs, limit, again, used, these)
+        }
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
             console,
+            preset,
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
+            run::run(&exe, unimplemented, strict, execute, console, preset)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),

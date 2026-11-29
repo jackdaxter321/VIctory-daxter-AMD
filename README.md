@@ -136,6 +136,22 @@ target\diag\victory.exe shaders <the shader archives>   # every shader translate
 target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
 ```
 
+### Using with XSEmu
+
+1. In XSEmu, open **Runners → Add custom runner**, paste this repository URL, and click **Build and install**.
+2. All fork optimizations, renderer ports (`VICTORY_PORT_*`), head-fix stride sweep (`VICTORY_SWEEP_PER_HEAP=1`), 60 FPS unlock, ambient lighting, and pipeline recording (`VICTORY_PIPELINE_BOOK=1`) are built into `victory.exe` by default — you get the same runtime as `scripts\play.ps1` without needing the script. Set `VICTORY_SAFE=1` to fall back to safe mode.
+3. **Switching between `min`, `med`, and `max` presets in XSEmu:**
+   - By default, XSEmu's **Console** setting controls the mode: set **Series X** in XSEmu for **`max`** (Series X native 4K), or **Series S** for Series S 1080p.
+   - To explicitly pick **`min`** (Series X 1080p), **`med`** (Series X 1440p), or **`max`** (Series X 4K) in XSEmu, click **Open executable folder** on the runner card, go up one folder into `data\`, open **`preset.txt`** (created automatically on first launch and never overwritten by XSEmu), and uncomment `min`, `med`, or `max`. You can also set a Windows environment variable `VICTORY_PRESET=min|med|max` (or pass `--preset min|med|max` on the CLI).
+4. **Shader & pipeline pre-caching in XSEmu:**
+   - XSEmu's UI currently displays *"Pre-caching shaders unsupported"* for all custom GitHub runners (XSEmu only wires its Pre-cache button for built-in curated runners).
+   - To keep gameplay stutter-free anyway, `victory.exe` records drawn pipelines during play and **automatically runs `victory warm --used` before launch** on subsequent runs (takes milliseconds when already cached; set `VICTORY_NO_WARM=1` to skip).
+   - If you also want to pre-translate every shader once ahead of time for the XSEmu runner, open PowerShell in the runner's `bin\` folder (**Open executable folder**) and run:
+     ```powershell
+     $env:VICTORY_CACHE_DIR = "..\cache"; $env:VICTORY_DATA_DIR = "..\data"
+     .\victory.exe shaders "<path to your game folder>"
+     ```
+
 Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.

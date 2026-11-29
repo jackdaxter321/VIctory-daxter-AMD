@@ -51,6 +51,7 @@ if ($Build -eq 'diag') {
     $settings.VICTORY_LOG = 'info'
 }
 if ($Safe) {
+    $settings.VICTORY_SAFE = '1'
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
     $settings.VICTORY_PORT_ORACLE = '0'; $settings.VICTORY_PORT_HIGH_MB = '0'
     $settings.VICTORY_PORT_BAR_BUFFERS_MB = '0'; $settings.VICTORY_PORT_XMEM_COMMIT = '0'
@@ -92,6 +93,7 @@ switch ($Preset) {
     }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($NoWarm) { $settings.VICTORY_NO_WARM = '1' }
 if ($Fsr4K) {
     $console = 'series-x'
     $settings.Remove('VICTORY_OUTPUT')
@@ -116,13 +118,5 @@ if ($discarded) {
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
-    if (-not $Safe -and -not $NoWarm) {
-        $cacheDir = if ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
-        $bookFile = Join-Path $cacheDir 'pipelines\known-pipelines.bin'
-        if (Test-Path $bookFile) {
-            Write-Host "Checking PSO cache (victory warm --used)..."
-            & $victory warm --used
-        }
-    }
     & $victory run $Exe --console $console --execute
 } finally { Pop-Location }
