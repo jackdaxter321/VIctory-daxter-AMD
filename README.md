@@ -158,14 +158,10 @@ target\diag\victory.exe warm --used                     # pipelines earlier runs
 3. **Changing presets, FSR 3 Frame Gen, and settings in XSEmu:**
    - **Easiest way:** press **`F1`** in-game, pick your **Preset** (`min` / `med` / `max`), **FSR 3 Frame Gen**, **FPS Cap**, etc., and select **`[ SAVE AND RESTART ]`**. Settings persist in `{runnerDir}\data\settings.txt` across XSEmu runs.
    - You can also edit `{runnerDir}\data\preset.txt` (created automatically on first launch) or set `VICTORY_PRESET=min|med|max`. When left on `AUTO`, XSEmu's **Console** setting controls the mode (Series X = `max` 4K, Series S = Series S 1080p).
-4. **Shader & pipeline pre-caching in XSEmu:**
-   - XSEmu's UI currently displays *"Pre-caching shaders unsupported"* for all custom GitHub runners (XSEmu only wires its Pre-cache button for built-in curated runners).
-   - To keep gameplay stutter-free anyway, `victory.exe` records drawn pipelines during play and **automatically runs `victory warm --used` before launch** on subsequent runs (takes milliseconds when already cached; toggle **Auto Warm PSOs** in `F1` or set `VICTORY_NO_WARM=1` to skip).
-   - If you also want to pre-translate every shader once ahead of time for the XSEmu runner, open PowerShell in the runner's `bin\` folder (**Open executable folder**) and run:
-     ```powershell
-     $env:VICTORY_CACHE_DIR = "..\cache"; $env:VICTORY_DATA_DIR = "..\data"
-     .\victory.exe shaders "<path to your game folder>"
-     ```
+4. **Shader & pipeline pre-caching in XSEmu (full guide: [docs/xsemu-precache.md](docs/xsemu-precache.md)):**
+   - XSEmu displays *"Pre-caching shaders unsupported"* for all custom GitHub runners (it only wires its Precache button for built-in curated runners).
+   - **Recommended workaround for XSEmu's native Precache button:** install XSEmu's built-in **`VIctory 7900 XTX`** runner, open its `bin\` folder (**Open executable folder**), and replace `victory.exe` with your `VIctory-daxter-AMD` `victory.exe`. Everything is compiled into that single binary, so XSEmu's **`Shaders + warm --used`** Precache button works natively! See [docs/xsemu-precache.md](docs/xsemu-precache.md) for step-by-step instructions.
+   - If you stay on the custom runner card, `victory.exe` still records drawn pipelines and **automatically runs `victory warm --used` before launch** on subsequent runs (or you can copy your standalone `cache\shaders` + `cache\pipelines` into the runner's `cache\` folder, or run `victory.exe shaders` once).
 
 Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
