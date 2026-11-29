@@ -257,7 +257,7 @@ pub unsafe fn apply_preset(
 }
 
 unsafe fn set_default(key: &str, value: &str) {
-    if std::env::var_os(key).is_none() {
+    if std::env::var_os(key).is_none_or(|v| v.is_empty()) {
         // SAFETY: caller guarantees single-threaded startup before workers spawn.
         unsafe { std::env::set_var(key, value) };
     }

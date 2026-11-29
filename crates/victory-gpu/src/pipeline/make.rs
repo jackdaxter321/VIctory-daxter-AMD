@@ -43,6 +43,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A one-shot character/decoration bake draw that must never be dropped by
+    /// the post-load traversal wait cap.
+    bake: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -59,8 +62,14 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let bake = shaders.iter().any(|s| {
+            let h = s.hash.as_str();
+            crate::draw::BAKE_PIXEL_SHADERS.contains(&h)
+                || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&h)
+        });
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            bake,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -455,11 +464,23 @@ fn world_wait_budget() -> Duration {
     })
 }
 
+/// True when the user explicitly requested a post-load wait cap via env or `live_tune.txt`.
+fn world_wait_explicit() -> bool {
+    crate::live::pipeline_world_wait_ms().is_some()
+        || std::env::var_os("VICTORY_PIPELINE_WORLD_WAIT_MS").is_some_and(|v| !v.is_empty())
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let screen = (p.screen || p.bake) && screens_first();
     let mut budget = if screen { screen_budget() } else { wait_budget() };
-    if crate::live::world_settled() {
+    // Port #14B's 8 ms traversal wait cap prevents driving freezes on a warm
+    // cache, but on a fresh/cold cache (e.g. first run in XSEmu) or for
+    // one-shot character/decoration bakes it would drop cold head/face PSOs.
+    if !p.bake
+        && crate::live::world_settled()
+        && (super::library::started_warm() || world_wait_explicit())
+    {
         let cap = world_wait_budget();
         if screen {
             let screen_cap = (cap.saturating_mul(4)).max(Duration::from_millis(25));
@@ -589,7 +610,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && (p.screen || p.bake) && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());

@@ -754,6 +754,8 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+/// Number of early pipelines loaded from disk at startup (0 on a cold cache).
+static INITIAL_EARLY: AtomicU64 = AtomicU64::new(0);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -763,10 +765,22 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        INITIAL_EARLY.store(set.len() as u64, Ordering::Relaxed);
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
     used
+}
+
+/// True when this run started with a populated `early-pipelines.txt` from a
+/// prior session (warm cache). False on a fresh/cold cache such as a first
+/// launch in XSEmu.
+pub(crate) fn started_warm() -> bool {
+    static WARM: OnceLock<bool> = OnceLock::new();
+    *WARM.get_or_init(|| {
+        drop(used());
+        INITIAL_EARLY.load(Ordering::Relaxed) >= 100
+    })
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.

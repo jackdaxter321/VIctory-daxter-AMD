@@ -71,6 +71,21 @@ pub fn run(
     if let Some(p) = active_preset {
         println!("preset         {}", p.name());
     }
+    if execute {
+        println!(
+            "defaults       safe={} sweep_per_heap={} ports={}{}{}{}{} thin={} ambient={} frame_ms={}",
+            u8::from(defaults::is_safe_mode()),
+            std::env::var("VICTORY_SWEEP_PER_HEAP").unwrap_or_default(),
+            std::env::var("VICTORY_PORT_CONSTANTS").unwrap_or_default(),
+            std::env::var("VICTORY_PORT_DESCRIPTORS").unwrap_or_default(),
+            std::env::var("VICTORY_PORT_CBV").unwrap_or_default(),
+            std::env::var("VICTORY_PORT_GUARD").unwrap_or_default(),
+            std::env::var("VICTORY_PORT_JOURNAL").unwrap_or_default(),
+            std::env::var("VICTORY_THIN").unwrap_or_default(),
+            std::env::var("VICTORY_AMBIENT").unwrap_or_default(),
+            std::env::var("VICTORY_FRAME_INTERVAL_MS").unwrap_or_default(),
+        );
+    }
     if execute && !defaults::is_safe_mode() && !defaults::no_warm() {
         auto_warm_used(&cfg);
     }
