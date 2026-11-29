@@ -3347,18 +3347,15 @@ impl HostHeap {
     /// 1. **Free dynamic slots (`self.count .. self.count + self.dynamic`)** where
     ///    `taken == false`: no active command list owns them, so dropping their
     ///    stale `kept` COM ref has zero visual risk.
-    /// 2. **Title slots (`0 .. self.count`)** ONLY when either:
-    ///    - the loose window's backing title memory is already unmapped (`unmapped == true`), OR
-    ///    - the slot is a tabled slot (`tabled != 0`) unused for `>= 300` frames
-    ///      (so `State::tables` transparently recreates it on any future use).
-    ///    Active bindless-only mapped slots (`tabled == 0 && !unmapped`) are left untouched.
+    /// 2. **Unmapped title slots (`0 .. self.count`)** ONLY when the loose window's
+    ///    backing title memory is already unmapped (`unmapped == true`). Mapped title
+    ///    slots are never nulled so live bindless shaders cannot read stale zeros.
     pub(crate) fn reclaim_idle_kept(&self, dead_ptrs: &crate::host::ByCopy<bool>) -> u64 {
         if self.sampler || dead_ptrs.is_empty() {
             return 0;
         }
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use std::sync::atomic::Ordering::{Acquire, Release};
         use windows::core::Interface;
-        let now_frame = crate::frame::current();
         let mut reclaimed = 0u64;
 
         // Tier 1: Reclaim stale COM references from FREE dynamic slots.
@@ -3390,14 +3387,15 @@ impl HostHeap {
             }
         }
 
-        // Tier 2: Reclaim unmapped or stale tabled title slots (and drop their
-        // `BufferSweep` `Arc<Shadow>` entry so `strong_count` reaches 1).
+        // Tier 2: Reclaim ONLY title slots whose backing loose-window title memory
+        // is already unmapped (`unmapped == true`), and drop their `BufferSweep`
+        // `Arc<Shadow>` entry so `strong_count` reaches 1.
+        // NEVER null a still-mapped title slot (even if `tabled_raw` is old):
+        // bindless shaders (e.g. foliage/tree instance & cull passes) can still
+        // read it by computed heap index, and live-nulling it both corrupts/flickers
+        // geometry and causes hot 4 MiB loose-window eviction/recopy thrash.
         let mut cleared_title_slots = Vec::new();
         for slot in 0..self.count {
-            let tabled_raw = self
-                .tabled
-                .get(slot as usize)
-                .map_or(0, |t| t.load(Relaxed) & !TABLED_READ);
             let matched_unmapped = self
                 .kept
                 .get(slot as usize)
@@ -3406,22 +3404,16 @@ impl HostHeap {
                     g.as_ref()
                         .and_then(|r| dead_ptrs.get(&(r.as_raw() as usize)).copied())
                 });
-            let Some(unmapped) = matched_unmapped else {
+            if matched_unmapped != Some(true) {
                 continue;
-            };
-            if !unmapped {
-                // Only touch mapped slots that were tabled and idle >= 300 frames;
-                // never touch active bindless-only mapped slots (`tabled_raw == 0`).
-                if tabled_raw == 0 || now_frame.saturating_sub(u64::from(tabled_raw - 1)) < 300 {
-                    continue;
-                }
             }
             let _made_guard = self.made.lock(slot);
             let still_matched = self.kept.get(slot as usize).is_some_and(|m| {
                 m.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .is_some_and(|r| dead_ptrs.contains_key(&(r.as_raw() as usize)))
+                    .and_then(|r| dead_ptrs.get(&(r.as_raw() as usize)).copied())
+                    == Some(true)
             });
             if !still_matched {
                 continue;
